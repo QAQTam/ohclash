@@ -87,7 +87,143 @@ pub struct Options {
 
 pub enum TokioRuntime {
     MultiThread,
+    MultiThreadLowPower { worker_threads: usize },
     SingleThread,
+}
+
+static POWER_SAVE_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Toggle low-power / screen-off behavior (relaxed TCP keepalive intervals, etc.).
+pub fn set_power_save_mode(enabled: bool) {
+    POWER_SAVE_MODE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_power_save_mode() -> bool {
+    POWER_SAVE_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Zero-allocation atomic snapshot of `(upload_bps, download_bps, upload_total, download_total)`.
+pub fn query_traffic_stats() -> (u64, u64, u64, u64) {
+    app::dispatcher::global_traffic_stats()
+}
+
+/// Callback for platforms (such as Android 10+ VpnService via
+/// `ConnectivityManager.getConnectionOwnerUid`) that resolve the owning
+/// application/process name from the pre-NAT/pre-FakeIP L3 tuple.
+/// Arguments: `(ip_proto: 6=TCP/17=UDP, src_addr, orig_dst_addr)`.
+pub type ProcessLookupFn = Arc<
+    dyn Fn(u8, std::net::SocketAddr, Option<std::net::SocketAddr>) -> Option<String>
+        + Send
+        + Sync,
+>;
+
+static PROCESS_LOOKUP: std::sync::RwLock<Option<ProcessLookupFn>> =
+    std::sync::RwLock::new(None);
+
+/// Register (or clear with `None`) a platform process-lookup hook used for
+/// `PROCESS-NAME` routing rules and connection attribution.
+pub fn set_process_lookup(cb: Option<ProcessLookupFn>) {
+    if let Ok(mut guard) = PROCESS_LOOKUP.write() {
+        *guard = cb;
+    }
+}
+
+pub(crate) fn lookup_process_name(
+    proto: u8,
+    src: std::net::SocketAddr,
+    orig_dst: Option<std::net::SocketAddr>,
+) -> Option<String> {
+    let cb = PROCESS_LOOKUP.read().ok()?.clone()?;
+    cb(proto, src, orig_dst)
+}
+
+#[cfg(target_os = "android")]
+fn detect_android_efficiency_cpus() -> Vec<usize> {
+    let mut entries: Vec<(usize, u64)> = Vec::new();
+    for cpu in 0..64usize {
+        let cap_path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
+        let freq_path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+        let metric = std::fs::read_to_string(&cap_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or_else(|| {
+                std::fs::read_to_string(&freq_path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            });
+        if let Some(m) = metric {
+            entries.push((cpu, m));
+        } else if cpu >= 8 && entries.is_empty() {
+            break;
+        }
+    }
+    if entries.len() < 4 {
+        return Vec::new();
+    }
+    entries.sort_by_key(|&(_, m)| m);
+    let min_m = entries[0].1;
+    let max_m = entries.last().map(|&(_, m)| m).unwrap_or(min_m);
+    if min_m == max_m {
+        return Vec::new();
+    }
+    let threshold = min_m.saturating_mul(115) / 100;
+    let mut selected: Vec<usize> = entries
+        .iter()
+        .filter(|&&(_, m)| m <= threshold)
+        .map(|&(cpu, _)| cpu)
+        .collect();
+    if selected.len() < 2 {
+        selected = entries.iter().take(2).map(|&(cpu, _)| cpu).collect();
+    }
+    if selected.len() >= entries.len() {
+        return Vec::new();
+    }
+    selected
+}
+
+#[cfg(target_os = "android")]
+fn pin_current_thread_to_cpus(cpus: &[usize]) {
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for &cpu in cpus {
+            if cpu < libc::CPU_SETSIZE as usize {
+                libc::CPU_SET(cpu, &mut set);
+            }
+        }
+        let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
+
+fn build_tokio_runtime(rt: &TokioRuntime) -> std::io::Result<tokio::runtime::Runtime> {
+    match rt {
+        TokioRuntime::MultiThread => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build(),
+        TokioRuntime::MultiThreadLowPower { worker_threads } => {
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder
+                .worker_threads((*worker_threads).max(1))
+                .max_blocking_threads(8)
+                .thread_keep_alive(std::time::Duration::from_secs(15))
+                .thread_name("clash-worker")
+                .enable_all();
+            #[cfg(target_os = "android")]
+            {
+                let eff_cpus = detect_android_efficiency_cpus();
+                if !eff_cpus.is_empty() {
+                    builder.on_thread_start(move || {
+                        pin_current_thread_to_cpus(&eff_cpus);
+                    });
+                }
+            }
+            builder.build()
+        }
+        TokioRuntime::SingleThread => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build(),
+    }
 }
 
 /// Process-level settings that also apply to replacement configurations.
@@ -215,14 +351,7 @@ pub fn start_scaffold_with_overrides(
         app::process::wait_for_previous_process();
     }
 
-    let rt = match opts.rt.as_ref().unwrap_or(&TokioRuntime::MultiThread) {
-        TokioRuntime::MultiThread => tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?,
-        TokioRuntime::SingleThread => tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?,
-    };
+    let rt = build_tokio_runtime(opts.rt.as_ref().unwrap_or(&TokioRuntime::MultiThread))?;
     let config_path = opts.config_path.or_else(|| {
         if let Config::File(ref p) = opts.config {
             Some(p.clone())
@@ -301,15 +430,7 @@ pub fn start_scaffold_instance(
     let token_clone = token.clone();
 
     let handle = std::thread::spawn(move || {
-        let rt = match rt_kind {
-            TokioRuntime::MultiThread => tokio::runtime::Builder::new_multi_thread(),
-            TokioRuntime::SingleThread => {
-                tokio::runtime::Builder::new_current_thread()
-            }
-        }
-        .enable_all()
-        .build()
-        .expect("Failed to build runtime");
+        let rt = build_tokio_runtime(&rt_kind).expect("Failed to build runtime");
 
         let (log_tx, _) = tokio::sync::broadcast::channel(100);
 

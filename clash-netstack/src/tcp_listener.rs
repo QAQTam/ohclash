@@ -13,8 +13,8 @@ use smoltcp::{
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 
-const DEFAULT_TCP_SEND_BUFFER_SIZE: u32 = 256 * 1024; // 256 KiB
-const DEFAULT_TCP_RECV_BUFFER_SIZE: u32 = 256 * 1024; // 256 KiB
+const DEFAULT_TCP_SEND_BUFFER_SIZE: u32 = 512 * 1024; // 512 KiB
+const DEFAULT_TCP_RECV_BUFFER_SIZE: u32 = 512 * 1024; // 512 KiB
 /// How long a new socket may wait in Listen for its SYN to be processed.
 const LISTEN_GRACE: Duration = Duration::from_secs(10);
 /// How often the stack still polls while waiting for room in a full
@@ -39,7 +39,7 @@ fn new_tcp_socket() -> tcp::Socket<'static> {
     socket.set_timeout(Some(smoltcp::time::Duration::from_secs(
         if cfg!(target_os = "linux") { 7200 } else { 60 },
     )));
-    socket.set_ack_delay(Some(Duration::from_millis(10).into()));
+    socket.set_ack_delay(None);
     socket.set_nagle_enabled(false);
     socket.set_congestion_control(tcp::CongestionControl::Cubic);
     socket
@@ -109,13 +109,21 @@ impl TcpListener {
         inbound: mpsc::UnboundedReceiver<Packet>,
         outbound: mpsc::Sender<Packet>,
     ) -> Self {
+        Self::with_mtu(inbound, outbound, crate::device::DEFAULT_MTU)
+    }
+
+    pub fn with_mtu(
+        inbound: mpsc::UnboundedReceiver<Packet>,
+        outbound: mpsc::Sender<Packet>,
+        mtu: usize,
+    ) -> Self {
         let (new_socket_tx, new_socket_rx) = mpsc::unbounded_channel();
         let kick = Arc::new(StackKick::default());
 
         let mut config =
             smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip);
         config.random_seed = rand::random();
-        let mut device = NetstackDevice::new(outbound);
+        let mut device = NetstackDevice::with_mtu(outbound, mtu);
         let mut iface = smoltcp::iface::Interface::new(
             config,
             &mut device,

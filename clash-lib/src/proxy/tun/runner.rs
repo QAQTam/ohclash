@@ -406,7 +406,9 @@ async fn run(
     let res = loop {
         let iface = default_interface.read().await.clone();
         let generation = CancellationToken::new();
-        let (stack, tcp_listener, udp_socket) = watfaq_netstack::NetStack::new();
+        let stack_mtu = usize::from(cfg.mtu.unwrap_or(1500).clamp(576, 65535));
+        let (stack, tcp_listener, udp_socket) =
+            watfaq_netstack::NetStack::with_mtu(stack_mtu);
         let framed = tun_rs::async_framed::DeviceFramed::new(
             device.clone(),
             tun_rs::async_framed::BytesCodec::new(),
