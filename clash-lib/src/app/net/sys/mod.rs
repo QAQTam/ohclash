@@ -50,6 +50,7 @@ pub(crate) struct ReceivingTun(u32);
 
 #[cfg(feature = "tun")]
 impl ReceivingTun {
+    #[allow(dead_code)]
     pub(crate) fn register(index: u32) -> Self {
         RECEIVING_TUNS.lock().unwrap().push(index);
         Self(index)
