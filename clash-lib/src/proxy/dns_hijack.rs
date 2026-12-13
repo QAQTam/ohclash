@@ -1,7 +1,10 @@
 //! DNS hijacking shared by the TUN and TPROXY inbounds.
 
 use crate::app::dns::{ThreadSafeDNSResolver, exchange_with_resolver};
-use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::{
+    op::{Message, MessageType, ResponseCode},
+    rr::RecordType,
+};
 use std::{future::Future, io};
 use tokio::task::JoinSet;
 use tracing::{trace, warn};
@@ -19,6 +22,15 @@ pub(crate) async fn exchange(
 ) -> io::Result<Vec<u8>> {
     let query = Message::from_vec(wire).map_err(io::Error::other)?;
     trace!("hijack dns request: {query:?}");
+    if let Some(q) = query.queries.first()
+        && matches!(
+            q.query_type(),
+            RecordType::AAAA | RecordType::HTTPS | RecordType::SVCB
+        )
+        && !resolver.ipv6()
+    {
+        return empty_noerror(&query).to_vec().map_err(io::Error::other);
+    }
     let encoded = match exchange_with_resolver(resolver, &query).await {
         Ok(mut response) => {
             // The ID belongs to this hop, not to the upstream one: hickory's
@@ -36,6 +48,21 @@ pub(crate) async fn exchange(
         warn!("hijacked dns exchange failed, answering SERVFAIL: {e}");
         server_failure(&query).to_vec().map_err(io::Error::other)
     })
+}
+
+/// An empty authoritative NOERROR reply echoing the query's ID and question.
+fn empty_noerror(query: &Message) -> Message {
+    let mut reply = Message::new(
+        query.metadata.id,
+        MessageType::Response,
+        query.metadata.op_code,
+    );
+    reply.metadata.authoritative = true;
+    reply.metadata.recursion_desired = query.metadata.recursion_desired;
+    reply.metadata.recursion_available = true;
+    reply.metadata.response_code = ResponseCode::NoError;
+    reply.add_queries(query.queries.iter().cloned());
+    reply
 }
 
 /// A SERVFAIL reply that echoes the query's ID and question.
