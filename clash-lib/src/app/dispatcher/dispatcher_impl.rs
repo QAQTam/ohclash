@@ -116,6 +116,17 @@ impl Dispatcher {
         mut lhs: Box<dyn ProxyStream>,
         proxy: Option<&str>,
     ) {
+        if sess.process.is_none() {
+            let orig_dst = sess.destination.clone().try_into_socket_addr();
+            if let Some(name) = crate::lookup_process_name(6, sess.source, orig_dst) {
+                sess.process = Some(Arc::new(crate::session::ProcessInfo {
+                    pid: 0,
+                    path: name.clone(),
+                    name,
+                }));
+            }
+        }
+
         let dest: SocksAddr =
             match reverse_lookup(&self.resolver, &sess.destination).await {
                 Some(dest) => dest,
@@ -528,6 +539,16 @@ async fn route_udp_flow(
         .clone()
         .must_into_socket_addr()
         .to_canonical();
+    if sess.process.is_none() {
+        let orig_dst = packet.dst_addr.clone().try_into_socket_addr();
+        if let Some(name) = crate::lookup_process_name(17, sess.source, orig_dst) {
+            sess.process = Some(Arc::new(crate::session::ProcessInfo {
+                pid: 0,
+                path: name.clone(),
+                name,
+            }));
+        }
+    }
     sess.destination = dest.clone();
     sess.inbound_user = packet.inbound_user.clone();
 

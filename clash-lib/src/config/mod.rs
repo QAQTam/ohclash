@@ -7,3 +7,4 @@ pub(crate) mod utils;
 mod yaml;
 pub use def::DNSListen;
 pub use internal::{InternalConfig as RuntimeConfig, *};
+pub use utils::OneOrMany;
