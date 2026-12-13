@@ -24,11 +24,17 @@ pub(super) struct Opened {
 
 impl Opened {
     fn new(device: Arc<tun_rs::AsyncDevice>, created: bool) -> Self {
-        // A device handed over as a file descriptor may not tell its index.
-        let index = device.if_index().inspect_err(|e| {
-            tracing::warn!("cannot tell the TUN's interface index: {e}");
-        });
-        let receiving = index.as_ref().ok().copied().map(ReceivingTun::register);
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+        let (index, receiving) = {
+            // A device handed over as a file descriptor may not tell its index.
+            let index = device.if_index().inspect_err(|e| {
+                tracing::warn!("cannot tell the TUN's interface index: {e}");
+            });
+            let receiving = index.as_ref().ok().copied().map(ReceivingTun::register);
+            (index, receiving)
+        };
+        #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
+        let receiving = None;
         Self {
             device,
             #[cfg(windows)]
