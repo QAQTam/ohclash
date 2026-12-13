@@ -37,9 +37,13 @@ impl TcpSide {
             return socket.set_keepalive(false);
         }
 
-        let (idle, interval, retries) = match self {
-            Self::Inbound => (10, 1, 3),
-            Self::Outbound => (30, 10, 6),
+        let (idle, interval, retries) = if crate::is_power_save_mode() {
+            (300, 30, 3)
+        } else {
+            match self {
+                Self::Inbound => (10, 1, 3),
+                Self::Outbound => (30, 10, 6),
+            }
         };
         let keepalive = TcpKeepalive::new()
             .with_time(Duration::from_secs(idle))

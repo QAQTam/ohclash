@@ -24,10 +24,17 @@ pub struct NetstackDevice {
     capabilities: DeviceCapabilities,
 }
 
+pub const DEFAULT_MTU: usize = 1500;
+
 impl NetstackDevice {
+    #[allow(dead_code)]
     pub fn new(tx_sender: mpsc::Sender<Packet>) -> Self {
+        Self::with_mtu(tx_sender, DEFAULT_MTU)
+    }
+
+    pub fn with_mtu(tx_sender: mpsc::Sender<Packet>, mtu: usize) -> Self {
         let mut capabilities = DeviceCapabilities::default();
-        capabilities.max_transmission_unit = 1500;
+        capabilities.max_transmission_unit = mtu.clamp(576, 65535);
         capabilities.medium = Medium::Ip;
 
         let (rx_sender, rx_queue) = mpsc::unbounded_channel::<Packet>();

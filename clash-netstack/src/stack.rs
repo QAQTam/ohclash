@@ -77,7 +77,19 @@ impl NetStack {
         crate::tcp_listener::TcpListener,
         crate::udp_socket::UdpSocket,
     ) {
-        Self::with_tcp_tx_capacity(4096)
+        Self::with_mtu(crate::device::DEFAULT_MTU)
+    }
+
+    /// Like [`NetStack::new`] with a custom interface MTU so smoltcp advertises
+    /// and segments TCP using the same MTU as the underlying TUN device.
+    pub fn with_mtu(
+        mtu: usize,
+    ) -> (
+        Self,
+        crate::tcp_listener::TcpListener,
+        crate::udp_socket::UdpSocket,
+    ) {
+        Self::with_tcp_tx_capacity_and_mtu(4096, mtu)
     }
 
     /// Like [`NetStack::new`] with a custom bound on queued outbound TCP
@@ -85,6 +97,17 @@ impl NetStack {
     #[doc(hidden)]
     pub fn with_tcp_tx_capacity(
         tcp_tx_capacity: usize,
+    ) -> (
+        Self,
+        crate::tcp_listener::TcpListener,
+        crate::udp_socket::UdpSocket,
+    ) {
+        Self::with_tcp_tx_capacity_and_mtu(tcp_tx_capacity, crate::device::DEFAULT_MTU)
+    }
+
+    fn with_tcp_tx_capacity_and_mtu(
+        tcp_tx_capacity: usize,
+        mtu: usize,
     ) -> (
         Self,
         crate::tcp_listener::TcpListener,
@@ -106,7 +129,8 @@ impl NetStack {
         let udp_socket = UdpSocket::new(udp_outbound_stack, udp_packet_sender);
         let (tcp_inbound_app, tcp_outbound_stack) =
             mpsc::unbounded_channel::<Packet>();
-        let tcp_listener = TcpListener::new(tcp_outbound_stack, tcp_packet_sender);
+        let tcp_listener =
+            TcpListener::with_mtu(tcp_outbound_stack, tcp_packet_sender, mtu);
 
         let stack = NetStack {
             udp_inbound: udp_inbound_app,

@@ -301,6 +301,78 @@ pub struct Manager {
     ticker: OnceLock<Mutex<TickerState>>,
 }
 
+/// Default capacity of the `closed_flows` ring buffer.
+/// Can be overridden via `experimental.closed-flows-cap` in config.
+pub const DEFAULT_CLOSED_FLOWS_CAP: usize = 50;
+
+static GLOBAL_UPLOAD_BLIP: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_DOWNLOAD_BLIP: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_UPLOAD_TOTAL: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_DOWNLOAD_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Zero-allocation atomic snapshot of `(upload_bps, download_bps, upload_total, download_total)`.
+pub fn global_traffic_stats() -> (u64, u64, u64, u64) {
+    (
+        GLOBAL_UPLOAD_BLIP.load(Ordering::Relaxed),
+        GLOBAL_DOWNLOAD_BLIP.load(Ordering::Relaxed),
+        GLOBAL_UPLOAD_TOTAL.load(Ordering::Relaxed),
+        GLOBAL_DOWNLOAD_TOTAL.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(unix)]
+fn should_block_connection_for_fd_limit() -> bool {
+    struct FdGuard {
+        null_fd: i32,
+        max_fd: i32,
+    }
+    static FD_GUARD: OnceLock<Option<FdGuard>> = OnceLock::new();
+    let guard = FD_GUARD.get_or_init(|| unsafe {
+        let null_fd = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
+        if null_fd < 0 {
+            return None;
+        }
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        let soft = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur > 0 {
+            limit.rlim_cur.min(i32::MAX as u64) as i32
+        } else {
+            1024
+        };
+        let max_fd = (soft / 4) * 3;
+        if max_fd <= 16 {
+            libc::close(null_fd);
+            return None;
+        }
+        Some(FdGuard { null_fd, max_fd })
+    });
+    let Some(g) = guard.as_ref() else {
+        return false;
+    };
+    unsafe {
+        let fd = libc::dup(g.null_fd);
+        if fd < 0 {
+            return true;
+        }
+        libc::close(fd);
+        fd > g.max_fd
+    }
+}
+
+#[cfg(not(unix))]
+fn should_block_connection_for_fd_limit() -> bool {
+    false
+}
+
+/// Global closed_flows capacity. Uses AtomicUsize so it can be
+/// updated on config reload (unlike OnceLock which is set-once).
+static CLOSED_FLOWS_CAP_CONFIG: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(DEFAULT_CLOSED_FLOWS_CAP);
+
+/// Set the global closed_flows capacity. Called during config loading.
+pub fn set_closed_flows_cap(cap: usize) {
+    CLOSED_FLOWS_CAP_CONFIG.store(cap, std::sync::atomic::Ordering::Release);
+}
+
 struct ClosedFlows {
     ring: VecDeque<ClosedFlowInfo>,
     /// `experimental.closed-flows-cap` in the config.
@@ -410,6 +482,10 @@ impl Manager {
         // connections until freshly measured usage passes the Hard threshold,
         // instead of rejecting at 1x the limit. Caches are still cleared at
         // 1x. Only applies with `:hard` and a ratio above 1.
+        GLOBAL_UPLOAD_BLIP.store(0, Ordering::Relaxed);
+        GLOBAL_DOWNLOAD_BLIP.store(0, Ordering::Relaxed);
+        GLOBAL_UPLOAD_TOTAL.store(0, Ordering::Relaxed);
+        GLOBAL_DOWNLOAD_TOTAL.store(0, Ordering::Relaxed);
         let manager = Arc::new(Self {
             connections: Default::default(),
             closed_flows: std::sync::Mutex::new(ClosedFlows {
@@ -481,6 +557,13 @@ impl Manager {
     }
 
     pub fn track(&self, info: Arc<TrackerInfo>, close_notify: Sender<()>) {
+        // FD high-water mark protection (75% of RLIMIT_NOFILE) to prevent EMFILE crashes.
+        if should_block_connection_for_fd_limit() {
+            let _ = close_notify.send(());
+            warn!("fd pressure: exceeding 75% of RLIMIT_NOFILE, rejected new connection");
+            return;
+        }
+
         // Memory pressure check: reject NEW connections when over limit.
         // Existing connections are kept alive (network stays up, just slower).
         // When memory drops below limit, new connections are accepted again.
@@ -737,15 +820,21 @@ impl Manager {
     pub fn push_uploaded(&self, n: usize) {
         self.upload_temp
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-        self.upload_total
-            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        let total = self
+            .upload_total
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(n as u64);
+        GLOBAL_UPLOAD_TOTAL.store(total, Ordering::Relaxed);
     }
 
     pub fn push_downloaded(&self, n: usize) {
         self.download_temp
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-        self.download_total
-            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        let total = self
+            .download_total
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(n as u64);
+        GLOBAL_DOWNLOAD_TOTAL.store(total, Ordering::Relaxed);
     }
 
     pub fn now(&self) -> (u64, u64) {
@@ -797,6 +886,20 @@ impl Manager {
             recent_failures: self.recent_failures_snapshot(),
             recent_closed,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn reset_statistic(&self) {
+        self.upload_temp.store(0, Ordering::Relaxed);
+        self.upload_blip.store(0, Ordering::Relaxed);
+        self.upload_total.store(0, Ordering::Relaxed);
+        self.download_temp.store(0, Ordering::Relaxed);
+        self.download_blip.store(0, Ordering::Relaxed);
+        self.download_total.store(0, Ordering::Relaxed);
+        GLOBAL_UPLOAD_BLIP.store(0, Ordering::Relaxed);
+        GLOBAL_DOWNLOAD_BLIP.store(0, Ordering::Relaxed);
+        GLOBAL_UPLOAD_TOTAL.store(0, Ordering::Relaxed);
+        GLOBAL_DOWNLOAD_TOTAL.store(0, Ordering::Relaxed);
     }
 
     pub fn memory_usage(&self) -> usize {
@@ -877,31 +980,37 @@ impl Manager {
     }
 
     async fn sample(manager: Weak<Self>) {
-        // Memory check runs every 5 seconds (not every 1s) to reduce CPU load.
-        // Traffic blip still updates every 1s.
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
-        let mut mem_check_counter: u32 = 0;
+        // Active mode ticks every 1s; screen-off power-save relaxes to 15s.
+        // The first sample fires immediately (same as upstream's interval
+        // first tick) so `now()` reflects traffic accumulated before start.
+        let mut first_tick = true;
+        let mut mem_check_elapsed_secs: u64 = 0;
         loop {
-            ticker.tick().await;
+            let sleep_secs: u64 = if crate::is_power_save_mode() { 15 } else { 1 };
+            if first_tick {
+                first_tick = false;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_secs(sleep_secs))
+                    .await;
+            }
             let Some(manager) = manager.upgrade() else {
                 return;
             };
             if manager.live_admission_limit.is_some() {
                 manager.activity_tick.fetch_add(1, Ordering::Relaxed);
             }
-            manager.upload_blip.store(
-                manager.upload_temp.swap(0, Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
-            manager.download_blip.store(
-                manager.download_temp.swap(0, Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
+            let up_delta = manager.upload_temp.swap(0, Ordering::Relaxed);
+            let down_delta = manager.download_temp.swap(0, Ordering::Relaxed);
+            let up_rate = up_delta / sleep_secs;
+            let down_rate = down_delta / sleep_secs;
+            manager.upload_blip.store(up_rate, Ordering::Relaxed);
+            manager.download_blip.store(down_rate, Ordering::Relaxed);
+            GLOBAL_UPLOAD_BLIP.store(up_rate, Ordering::Relaxed);
+            GLOBAL_DOWNLOAD_BLIP.store(down_rate, Ordering::Relaxed);
 
-            // Memory pressure check every 5 seconds
-            mem_check_counter += 1;
-            if mem_check_counter >= 5 {
-                mem_check_counter = 0;
+            mem_check_elapsed_secs += sleep_secs;
+            if mem_check_elapsed_secs >= 5 {
+                mem_check_elapsed_secs = 0;
                 manager.check_memory_pressure().await;
             }
         }
