@@ -698,6 +698,7 @@ pub struct Totp {
 pub struct OutboundHysteria2 {
     pub name: String,
     pub server: String,
+    #[serde(default)]
     pub port: u16,
     /// port hopping
     pub ports: Option<String>,

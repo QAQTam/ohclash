@@ -65,6 +65,18 @@ impl PortGenerator {
         list
     }
 
+    pub fn first_non_zero_port(&self) -> Option<u16> {
+        if self.default != 0 {
+            return Some(self.default);
+        }
+        if let Some(&p) = self.ports.iter().find(|&&p| p != 0) {
+            return Some(p);
+        }
+        self.range
+            .iter()
+            .find_map(|r| (*r.start() != 0).then_some(*r.start()))
+    }
+
     pub fn parse_ports_str(self, ports: &str) -> Result<Self, ParseIntError> {
         if ports.is_empty() {
             return Ok(self);
@@ -95,7 +107,38 @@ impl TryFrom<OutboundHysteria2> for Handler {
     type Error = crate::Error;
 
     fn try_from(value: OutboundHysteria2) -> Result<Self, Self::Error> {
-        let addr = SocksAddr::try_from((value.server, value.port))?;
+        let mut ports_gen = if let Some(ports) = value.ports {
+            Some(
+                PortGenerator::new(value.port)
+                    .parse_ports_str(&ports)
+                    .map_err(|e| {
+                        crate::Error::InvalidConfig(format!(
+                            "hysteria2 parse ports error: {e:?}, ports: {ports:?}"
+                        ))
+                    })?,
+            )
+        } else {
+            None
+        };
+
+        let effective_port = if value.port != 0 {
+            value.port
+        } else if let Some(port_gen) = ports_gen.as_mut() {
+            let p = port_gen.first_non_zero_port().ok_or_else(|| {
+                crate::Error::InvalidConfig(
+                    "hysteria2 `ports` did not contain any valid non-zero port"
+                        .to_owned(),
+                )
+            })?;
+            port_gen.default = p;
+            p
+        } else {
+            return Err(crate::Error::InvalidConfig(
+                "hysteria2 requires either `port` or `ports`".to_owned(),
+            ));
+        };
+
+        let addr = SocksAddr::try_from((value.server, effective_port))?;
 
         let obfs = match (value.obfs, value.obfs_password.as_ref()) {
             (Some(obfs), Some(passwd)) => match obfs {
@@ -114,19 +157,6 @@ impl TryFrom<OutboundHysteria2> for Handler {
             _ => None,
         };
 
-        let ports_gen = if let Some(ports) = value.ports {
-            Some(
-                PortGenerator::new(value.port)
-                    .parse_ports_str(&ports)
-                    .map_err(|e| {
-                        crate::Error::InvalidConfig(format!(
-                            "hysteria2 parse ports error: {e:?}, ports: {ports:?}"
-                        ))
-                    })?,
-            )
-        } else {
-            None
-        };
         let hop_interval = value.hop_interval.map(std::time::Duration::from_secs);
         let opts = HystOption {
             name: value.name,
@@ -165,4 +195,34 @@ fn test_port_gen() {
         let port = p.get();
         assert!(all.contains(&port));
     }
+}
+
+#[test]
+fn test_hysteria2_ports_without_single_port() {
+    crate::setup_default_crypto_provider();
+    let cfg: OutboundHysteria2 = serde_yaml::from_str(
+        r#"
+name: "hy2-hop-only"
+server: "hk.example.com"
+ports: "12001-12005"
+hop-interval: 20
+password: "secret"
+skip-cert-verify: false
+"#,
+    )
+    .expect("OutboundHysteria2 should deserialize when only `ports` is given");
+    assert_eq!(cfg.port, 0);
+    let _handler = Handler::try_from(cfg)
+        .expect("Handler should build from ports-only hysteria2 config");
+
+    let missing_both: OutboundHysteria2 = serde_yaml::from_str(
+        r#"
+name: "hy2-no-port"
+server: "hk.example.com"
+password: "secret"
+skip-cert-verify: false
+"#,
+    )
+    .unwrap();
+    assert!(Handler::try_from(missing_both).is_err());
 }
