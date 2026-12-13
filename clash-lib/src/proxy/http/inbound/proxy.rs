@@ -37,7 +37,11 @@ pub fn maybe_socks_addr(r: &Uri) -> Option<SocksAddr> {
     );
 
     r.host().map(|x| {
-        if let Ok(ip) = x.parse::<IpAddr>() {
+        let host = x
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(x);
+        if let Ok(ip) = host.parse::<IpAddr>() {
             SocksAddr::Ip((ip, port).into())
         } else {
             SocksAddr::Domain(x.to_string(), port)
@@ -176,5 +180,29 @@ pub async fn handle(
 
     if let Err(http_err) = result {
         warn!("Error while serving HTTP connection: {}", http_err);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::maybe_socks_addr;
+    use crate::session::SocksAddr;
+    use http::Uri;
+
+    #[test]
+    fn maybe_socks_addr_parses_bracketed_ipv6_connect_authority_as_ip() {
+        let uri: Uri = "[2606:4700:4700::1111]:443".parse().unwrap();
+        let addr = maybe_socks_addr(&uri).unwrap();
+        assert_eq!(
+            addr,
+            SocksAddr::Ip("[2606:4700:4700::1111]:443".parse().unwrap())
+        );
+
+        let full_uri: Uri = "https://[2606:4700:4700::1111]/cdn-cgi/trace".parse().unwrap();
+        let full_addr = maybe_socks_addr(&full_uri).unwrap();
+        assert_eq!(
+            full_addr,
+            SocksAddr::Ip("[2606:4700:4700::1111]:443".parse().unwrap())
+        );
     }
 }
