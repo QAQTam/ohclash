@@ -26,6 +26,9 @@ env:
 jobs:
   build:
     name: Build
+    # release.yml pushes the version bump to master and as a tag: only run for the tag.
+    if: >-
+      ${{ !(github.ref == 'refs/heads/master' && startsWith(github.event.head_commit.message, 'chore: bump version to v')) }}
     permissions:
       contents: write
     uses: rust-proxy/workflows/.github/workflows/rust-build.yml@c6a8ed99ad113509453472cc476cf9f6c376924f
@@ -50,7 +53,8 @@ jobs:
   # as passed.
   passed:
     name: CI passed
-    if: always()
+    if: >-
+      ${{ always() && !(github.ref == 'refs/heads/master' && startsWith(github.event.head_commit.message, 'chore: bump version to v')) }}
     needs: [build]
     runs-on: ubuntu-latest
     steps:
