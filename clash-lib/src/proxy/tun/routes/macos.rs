@@ -4,7 +4,7 @@ use ipnet::IpNet;
 use route_manager::{Route, RouteManager};
 use tracing::info;
 
-use crate::{app::net::OutboundInterface, config::internal::config::TunConfig};
+use crate::{app::net::OutboundInterface, proxy::tun::TunOptions};
 
 /// Sends `dest` through `via`, like `route add <dest> -interface <via>`.
 pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> io::Result<()> {
@@ -20,6 +20,6 @@ pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> io::Result<()> {
 }
 
 /// The routes through the TUN interface go away with it.
-pub fn maybe_routes_clean_up(_: &TunConfig) -> io::Result<()> {
+pub fn maybe_routes_clean_up(_: &TunOptions) -> io::Result<()> {
     Ok(())
 }

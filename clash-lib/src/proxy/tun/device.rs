@@ -9,25 +9,29 @@
 use std::sync::Arc;
 use url::Url;
 
-use crate::{Error, app::net::ReceivingTun, config::config::TunConfig};
+use crate::{Error, proxy::tun::TunOptions};
 
 /// An open TUN device.
-pub(super) struct Opened {
+pub(super) struct Opened<G> {
     pub device: Arc<tun_rs::AsyncDevice>,
     #[cfg(windows)]
     pub index: std::io::Result<u32>,
     /// Created by this process, so closing it removes it.
     pub created: bool,
     /// Registered before any route leads into it.
-    pub receiving: Option<ReceivingTun>,
+    pub receiving: Option<G>,
 }
 
-impl Opened {
-    fn new(device: Arc<tun_rs::AsyncDevice>, created: bool) -> Self {
+impl<G> Opened<G> {
+    fn new(
+        device: Arc<tun_rs::AsyncDevice>,
+        created: bool,
+        register: impl FnOnce(u32) -> G,
+    ) -> Self {
         let index = interface_index(&device).inspect_err(|e| {
             tracing::warn!("cannot tell the TUN's interface index: {e}");
         });
-        let receiving = index.as_ref().ok().copied().map(ReceivingTun::register);
+        let receiving = index.as_ref().ok().copied().map(register);
         Self {
             device,
             #[cfg(windows)]
@@ -145,17 +149,18 @@ pub(crate) fn validate_device_id(device_id: &str) -> Result<(), Error> {
 }
 
 /// Open (or create and set up) the TUN device configured in `cfg`.
-pub(super) async fn open_device(
-    cfg: &TunConfig,
+pub(super) async fn open_device<G>(
+    register: impl FnOnce(u32) -> G,
+    cfg: &TunOptions,
     #[cfg(unix)] retained_fd: &std::sync::OnceLock<Arc<tun_rs::AsyncDevice>>,
     #[cfg(unix)] previous_fd: Option<&Arc<tun_rs::AsyncDevice>>,
-) -> Result<Opened, Error> {
+) -> Result<Opened<G>, Error> {
     match DeviceSource::parse(&cfg.device_id)? {
         #[cfg(unix)]
         DeviceSource::Fd(fd) => {
             use std::os::fd::AsRawFd;
             if let Some(device) = retained_fd.get() {
-                return Ok(Opened::new(device.clone(), false));
+                return Ok(Opened::new(device.clone(), false, register));
             }
             let device = match previous_fd.filter(|dev| dev.as_raw_fd() as u32 == fd)
             {
@@ -165,11 +170,14 @@ pub(super) async fn open_device(
             Ok(Opened::new(
                 retained_fd.get_or_init(|| device).clone(),
                 false,
+                register,
             ))
         }
         #[cfg(not(unix))]
-        DeviceSource::Fd(fd) => open_fd(fd).map(|d| Opened::new(Arc::new(d), false)),
-        DeviceSource::Named(dev) => open_named(cfg, &dev).await,
+        DeviceSource::Fd(fd) => {
+            open_fd(fd).map(|d| Opened::new(Arc::new(d), false, register))
+        }
+        DeviceSource::Named(dev) => open_named(register, cfg, &dev).await,
     }
 }
 
@@ -189,7 +197,7 @@ pub(super) async fn close_device(
 /// Wait (a bounded time) until the interface `cfg` names is gone. Returns
 /// whether it is.
 #[cfg(windows)]
-pub(super) fn wait_until_removed(cfg: &TunConfig) -> bool {
+pub(super) fn wait_until_removed(cfg: &TunOptions) -> bool {
     let Ok(DeviceSource::Named(dev)) = DeviceSource::parse(&cfg.device_id) else {
         return true;
     };
@@ -220,7 +228,7 @@ static PENDING_REMOVALS: std::sync::Mutex<Vec<Arc<str>>> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(windows)]
-pub(super) fn mark_pending_removal(cfg: &TunConfig) -> Option<Arc<str>> {
+pub(super) fn mark_pending_removal(cfg: &TunOptions) -> Option<Arc<str>> {
     let Ok(DeviceSource::Named(dev)) = DeviceSource::parse(&cfg.device_id) else {
         return None;
     };
@@ -289,7 +297,11 @@ fn open_fd(fd: u32) -> Result<tun_rs::AsyncDevice, Error> {
     target_os = "android",
     target_env = "ohos"
 ))]
-async fn open_named(_cfg: &TunConfig, _dev: &NamedDevice) -> Result<Opened, Error> {
+async fn open_named<G>(
+    _register: impl FnOnce(u32) -> G,
+    _cfg: &TunOptions,
+    _dev: &NamedDevice,
+) -> Result<Opened<G>, Error> {
     Err(Error::InvalidConfig(
         "only fd is supported on mobile platforms".to_string(),
     ))
@@ -316,17 +328,16 @@ mod desktop {
     use tracing::{debug, info};
     use tun_rs::DeviceBuilder;
 
-    use super::{NamedDevice, Opened};
-    use crate::{
-        Error, config::config::TunConfig, proxy::tun::routes::maybe_add_routes,
-    };
+    use super::{NamedDevice, Opened, TunOptions};
+    use crate::{Error, proxy::tun::routes::maybe_add_routes};
 
     /// Reuse the interface if it exists; otherwise create it, wait for the OS
     /// to list it, and add the configured routes.
-    pub(super) async fn open_named(
-        cfg: &TunConfig,
+    pub(super) async fn open_named<G>(
+        register: impl FnOnce(u32) -> G,
+        cfg: &TunOptions,
         dev: &NamedDevice,
-    ) -> Result<Opened, Error> {
+    ) -> Result<Opened<G>, Error> {
         let name = dev.name.as_str();
         #[cfg(windows)]
         super::wait_for_pending_removal(name).await?;
@@ -340,7 +351,7 @@ mod desktop {
                     #[cfg(windows)]
                     crate::proxy::tun::routes::configure_existing_dns(cfg, name)?;
                     info!("skipping route setup for existing tun {}", name);
-                    return Ok(Opened::new(Arc::new(device), false));
+                    return Ok(Opened::new(Arc::new(device), false, register));
                 }
                 // It may be the adapter of a previous process, which Wintun
                 // is still removing: create a new one once it is gone.
@@ -371,7 +382,7 @@ mod desktop {
         let created = CreatedInterface::create(name)?;
         let device = Arc::new(build_new(cfg, dev)?);
         wait_until_visible(name).await?;
-        let opened = Opened::new(device, true);
+        let opened = Opened::new(device, true, register);
         info!("setting up routes for tun {}", name);
         if let Err(e) = maybe_add_routes(cfg, name) {
             // Linux and FreeBSD undo a partial setup themselves; elsewhere
@@ -395,7 +406,7 @@ mod desktop {
     /// plain attach resets the mask to 0, the kernel default.)
     #[cfg(target_os = "linux")]
     fn build_new(
-        cfg: &TunConfig,
+        cfg: &TunOptions,
         dev: &NamedDevice,
     ) -> std::io::Result<tun_rs::AsyncDevice> {
         builder(cfg, dev, true)
@@ -412,7 +423,7 @@ mod desktop {
 
     #[cfg(not(target_os = "linux"))]
     fn build_new(
-        cfg: &TunConfig,
+        cfg: &TunOptions,
         dev: &NamedDevice,
     ) -> std::io::Result<tun_rs::AsyncDevice> {
         builder(cfg, dev, true).build_async()
@@ -422,7 +433,7 @@ mod desktop {
     /// create; an existing one keeps its addresses. The MTU (`tun.mtu` or the
     /// platform default) is applied in both cases, as it always has been.
     fn builder(
-        cfg: &TunConfig,
+        cfg: &TunOptions,
         dev: &NamedDevice,
         assign_addresses: bool,
     ) -> DeviceBuilder {
@@ -604,16 +615,16 @@ mod tests {
     #[test]
     fn older_cleanup_cannot_clear_a_new_pending_removal() {
         use super::{
-            Arc, TunConfig, clear_pending_removal, mark_pending_removal,
+            Arc, TunOptions, clear_pending_removal, mark_pending_removal,
             pending_removal,
         };
 
-        let cfg = TunConfig {
+        let cfg = TunOptions {
             device_id: "Pending-removal-test".into(),
             ..Default::default()
         };
         let first = mark_pending_removal(&cfg).unwrap();
-        let second = mark_pending_removal(&TunConfig {
+        let second = mark_pending_removal(&TunOptions {
             device_id: "dev://pending-removal-test".into(),
             ..cfg
         })

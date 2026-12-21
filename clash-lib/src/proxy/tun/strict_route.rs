@@ -1,5 +1,5 @@
 //! Lifetime-bound Windows Filtering Platform rules for strict TUN routing.
-use crate::config::config::TunConfig;
+use crate::proxy::tun::TunOptions;
 use ipnet::Ipv6Net;
 use std::{io, net::Ipv6Addr, os::windows::ffi::OsStrExt, ptr};
 use windows::{
@@ -100,7 +100,7 @@ fn ipv6_destination(mask: &mut FWP_V6_ADDR_AND_MASK) -> FWPM_FILTER_CONDITION0 {
 }
 
 impl Policy {
-    pub(super) fn install(index: u32, cfg: &TunConfig) -> io::Result<Self> {
+    pub(super) fn install(index: u32, cfg: &TunOptions) -> io::Result<Self> {
         let session = FWPM_SESSION0 {
             flags: FWPM_SESSION_FLAG_DYNAMIC,
             ..Default::default()
@@ -199,7 +199,7 @@ impl Policy {
 
 fn add_policy_filters(
     index: u32,
-    cfg: &TunConfig,
+    cfg: &TunOptions,
     app: FWPM_FILTER_CONDITION0,
     mut add: impl FnMut(
         GUID,
@@ -243,7 +243,7 @@ fn add_policy_filters(
         add(layer, FWP_ACTION_PERMIT, APP_PERMIT, &mut [app])?;
         add(layer, FWP_ACTION_PERMIT, LOOPBACK_PERMIT, &mut [loopback])?;
         add(layer, FWP_ACTION_PERMIT, TUN_PERMIT, &mut [via_tun])?;
-        if cfg.dns_interception.is_enabled() {
+        if cfg.intercept_dns {
             for transport in [IPPROTO_TCP, IPPROTO_UDP] {
                 add(
                     layer,
@@ -321,12 +321,11 @@ fn add_policy_filters(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{config::TunDnsHijack, def::TunDnsMode};
 
     #[test]
     fn ipv6_exceptions_yield_to_dns_protection() -> io::Result<()> {
-        let cfg = TunConfig {
-            dns_interception: TunDnsHijack::Udp53,
+        let cfg = TunOptions {
+            intercept_dns: true,
             strict_route_ipv6_exclusions: vec![
                 "2001:db8:abcd::1/48".parse().unwrap(),
             ],
@@ -421,7 +420,7 @@ mod tests {
         let mut discovered = false;
         add_policy_filters(
             42,
-            &TunConfig::default(),
+            &TunOptions::default(),
             FWPM_FILTER_CONDITION0::default(),
             |layer, action, _, conditions| {
                 if let [transport, local_port, remote_port, address] = conditions
@@ -460,14 +459,13 @@ mod tests {
 
     #[test]
     fn off_tun_dns_filters_follow_interception_in_both_families() -> io::Result<()> {
-        let mut cfg = TunConfig {
+        let mut cfg = TunOptions {
             gateway_v6: Some("fdfe:dcba:9876::1/126".parse().unwrap()),
-            dns_mode: Some(TunDnsMode::Native),
             ..Default::default()
         };
         for enabled in [false, true] {
             if enabled {
-                cfg.dns_interception = TunDnsHijack::Udp53;
+                cfg.intercept_dns = true;
             }
             let mut blocks = Vec::new();
             add_policy_filters(

@@ -17,7 +17,7 @@ use super::freebsd_route_msg::{
 };
 use crate::{
     app::net::OutboundInterface, common::errors::new_io_error,
-    config::internal::config::TunConfig,
+    proxy::tun::TunOptions,
 };
 
 // FreeBSD uses FIBs (Forwarding Information Bases) for multiple routing
@@ -718,7 +718,7 @@ struct Bypass {
 
 /// The bypass FIB: not FIB 0, the host's own, and net.fibs is at most 65535.
 /// Checked before changing any route.
-pub fn check_route_table(cfg: &TunConfig) -> io::Result<()> {
+pub fn check_route_table(cfg: &TunOptions) -> io::Result<()> {
     if !(1..65535).contains(&cfg.route_table) {
         return Err(new_io_error(format!(
             "route-table {} is not a FreeBSD bypass FIB (1-65534)",
@@ -732,7 +732,7 @@ pub fn check_route_table(cfg: &TunConfig) -> io::Result<()> {
 /// gateways, and make room for the bypass FIB. With `strict_v6`, an IPv6
 /// default that cannot be looked up is an error: route_all would replace it
 /// without being able to restore it.
-fn prepare_bypass(cfg: &TunConfig, strict_v6: bool) -> io::Result<Bypass> {
+fn prepare_bypass(cfg: &TunOptions, strict_v6: bool) -> io::Result<Bypass> {
     check_route_table(cfg)?;
     // A previous run that was killed did not clean up: FIB 0's default may
     // still point at its TUN.
@@ -768,7 +768,7 @@ fn prepare_bypass(cfg: &TunConfig, strict_v6: bool) -> io::Result<Bypass> {
 /// reuse the saved original gateway instead of re-reading (now incorrect)
 /// the default route, which by then points at the tun.
 pub fn setup_policy_routing(
-    tun_cfg: &TunConfig,
+    tun_cfg: &TunOptions,
     via: &OutboundInterface,
 ) -> io::Result<()> {
     let bypass_fib = tun_cfg.route_table;
@@ -830,7 +830,7 @@ pub fn setup_policy_routing(
 /// This is the FreeBSD equivalent of Linux's `routes: [...]+ fwmark` rollback
 /// (FreeBSD has no fwmark, so we lean on FIBs instead).
 pub fn setup_partial_fib(
-    tun_cfg: &TunConfig,
+    tun_cfg: &TunOptions,
     via: &OutboundInterface,
 ) -> io::Result<()> {
     let bypass_fib = tun_cfg.route_table;
@@ -860,7 +860,7 @@ pub fn setup_partial_fib(
 /// full `route_all` case, where we moved FIB 0's default onto the tun) restore
 /// the original default route in FIB 0. Best-effort — missing state means a
 /// clean-up was already performed (or setup never happened), which is fine.
-pub fn maybe_routes_clean_up(tun_cfg: &TunConfig) -> io::Result<()> {
+pub fn maybe_routes_clean_up(tun_cfg: &TunOptions) -> io::Result<()> {
     if !tun_cfg.enable {
         return Ok(());
     }
@@ -940,8 +940,8 @@ mod tests {
         crate::app::net::get_interface_by_name(name).unwrap()
     }
 
-    fn config(fib: u32, v6: bool) -> TunConfig {
-        TunConfig {
+    fn config(fib: u32, v6: bool) -> TunOptions {
+        TunOptions {
             enable: true,
             route_all: true,
             route_table: fib,

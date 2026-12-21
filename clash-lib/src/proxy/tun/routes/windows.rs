@@ -1,9 +1,11 @@
 use crate::{
     app::net::OutboundInterface,
     common::errors::new_io_error,
-    config::internal::config::{TunConfig, TunDnsHijack},
     defer,
-    session::Network,
+    proxy::tun::{
+        TunOptions,
+        options::{AdapterDns, DnsRoutes},
+    },
 };
 use ipnet::IpNet;
 use std::{
@@ -86,11 +88,10 @@ fn get_guid(iface: &OutboundInterface) -> io::Result<GUID> {
 }
 
 pub(super) fn configure_dns(
-    cfg: &TunConfig,
+    cfg: &TunOptions,
     iface: &OutboundInterface,
 ) -> io::Result<()> {
-    use crate::config::{config::tun_dns_servers, def::TunDnsMode};
-    let Some(mode) = cfg.dns_mode else {
+    let Some(mode) = &cfg.dns_mode else {
         // Legacy dns-hijack: point the adapter at an address that routes into
         // the TUN so the Windows resolver's queries are intercepted.
         if let Some(server) = adapter_dns_server(cfg, iface.index)
@@ -104,8 +105,8 @@ pub(super) fn configure_dns(
     };
     let mut v4 = String::new();
     let mut v6 = String::new();
-    if mode != TunDnsMode::Disabled {
-        for address in tun_dns_servers(cfg.gateway, cfg.gateway_v6) {
+    if let AdapterDns::Servers(servers) = mode {
+        for address in servers {
             match address {
                 IpAddr::V4(ip) => v4 = ip.to_string(),
                 IpAddr::V6(ip) => v6 = ip.to_string(),
@@ -181,14 +182,14 @@ fn set_dns(guid: GUID, flags: u32, servers: &str) -> io::Result<()> {
         .map_err(new_io_error)
 }
 
-fn covers_ipv4_default(cfg: &TunConfig) -> bool {
+fn covers_ipv4_default(cfg: &TunOptions) -> bool {
     cfg.route_all
         || IpNet::aggregate(&cfg.routes)
             .contains(&IpNet::V4(ipnet::Ipv4Net::default()))
 }
 
 pub(super) fn adapter_dns_server(
-    cfg: &TunConfig,
+    cfg: &TunOptions,
     tun_index: u32,
 ) -> Option<Ipv4Addr> {
     dns_server_v4(cfg, |ip| routes_to_interface(ip.into(), tun_index))
@@ -204,16 +205,19 @@ pub(super) fn routes_to_interface(ip: IpAddr, index: u32) -> bool {
 }
 
 pub(super) fn existing_dns_is_reachable(
-    cfg: &TunConfig,
+    cfg: &TunOptions,
     routed_to_tun: impl Fn(IpAddr) -> bool,
 ) -> bool {
-    cfg.dns_mode == Some(crate::config::def::TunDnsMode::Disabled)
-        || crate::config::config::tun_dns_servers(cfg.gateway, cfg.gateway_v6)
-            .all(routed_to_tun)
+    match &cfg.dns_mode {
+        Some(AdapterDns::Servers(servers)) => {
+            servers.iter().copied().all(routed_to_tun)
+        }
+        _ => true,
+    }
 }
 
 fn dns_server_v4(
-    cfg: &TunConfig,
+    cfg: &TunOptions,
     routed_to_tun: impl Fn(Ipv4Addr) -> bool,
 ) -> Option<Ipv4Addr> {
     if !covers_ipv4_default(cfg) {
@@ -221,24 +225,23 @@ fn dns_server_v4(
     }
 
     let preferred = Ipv4Addr::new(1, 1, 1, 1);
-    if cfg
-        .dns_interception
-        .matches((preferred, 53).into(), Network::Udp)
-        && routed_to_tun(preferred)
-    {
+    let intercepted = match &cfg.dns_routes {
+        DnsRoutes::Disabled => false,
+        DnsRoutes::Udp53 => true,
+        DnsRoutes::Destinations(ips) => ips
+            .iter()
+            .any(|ip| ip.is_unspecified() || *ip == IpAddr::V4(preferred)),
+    };
+    if intercepted && routed_to_tun(preferred) {
         return Some(preferred);
     }
 
-    let TunDnsHijack::Destinations(targets) = &cfg.dns_interception else {
+    let DnsRoutes::Destinations(targets) = &cfg.dns_routes else {
         return None;
     };
     targets.iter().find_map(|target| {
-        let SocketAddr::V4(target) = target else {
-            return None;
-        };
-        let ip = *target.ip();
-        (target.port() == 53
-            && !ip.is_unspecified()
+        let IpAddr::V4(ip) = *target else { return None };
+        (!ip.is_unspecified()
             && !ip.is_loopback()
             && !ip.is_multicast()
             && !ip.is_broadcast()
@@ -251,7 +254,7 @@ fn dns_server_v4(
 #[cfg(test)]
 #[test]
 fn split_ipv4_default_triggers_dns_setup() {
-    let mut cfg = TunConfig {
+    let mut cfg = TunOptions {
         routes: vec!["0.0.0.0/1".parse().unwrap(), "::/0".parse().unwrap()],
         ..Default::default()
     };
@@ -260,7 +263,7 @@ fn split_ipv4_default_triggers_dns_setup() {
     assert!(covers_ipv4_default(&cfg));
 }
 
-pub fn maybe_routes_clean_up(_: &TunConfig) -> std::io::Result<()> {
+pub fn maybe_routes_clean_up(_: &TunOptions) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -292,12 +295,13 @@ mod tests {
             ("[]", None),
             ("false", None),
         ] {
-            let cfg = crate::Config::Str(format!(
+            let cfg: TunOptions = crate::Config::Str(format!(
                 "tun: {{gateway: 198.18.0.1/24, dns-hijack: {hijack}}}"
             ))
             .try_parse_strict()
             .unwrap()
-            .tun;
+            .tun
+            .into();
             // The adapter's own DNS is a fallback for nonempty lists, only
             // when Windows would send traffic for it through this interface.
             if expected == Some("198.18.0.2") {
@@ -312,44 +316,47 @@ mod tests {
                 "{hijack}"
             );
         }
-        let cfg = crate::Config::Str(
+        let cfg: TunOptions = crate::Config::Str(
             "tun: {route-address: [192.0.2.0/24], dns-hijack: ['192.0.2.53:53']}"
                 .into(),
         )
         .try_parse_strict()
         .unwrap()
-        .tun;
+        .tun
+        .into();
         assert_eq!(dns_server_v4(&cfg, |_| true), None);
     }
 
     #[test]
     fn reused_adapter_checks_both_dns_routes_before_writing_either_family() {
-        use crate::config::def::TunDnsMode;
-        let mut cfg = TunConfig {
+        use crate::config::{config::TunConfig, def::TunDnsMode};
+        let mut cfg: TunOptions = TunConfig {
             gateway: "198.18.0.1/30".parse().unwrap(),
             gateway_v6: Some("fd00::1/126".parse().unwrap()),
             dns_mode: Some(TunDnsMode::Native),
             ..Default::default()
-        };
+        }
+        .into();
         assert!(!existing_dns_is_reachable(&cfg, |ip| ip.is_ipv4()));
         assert!(!existing_dns_is_reachable(&cfg, |ip| ip.is_ipv6()));
         let routed: [IpAddr; 2] =
             ["198.18.0.2".parse().unwrap(), "fd00::2".parse().unwrap()];
         assert!(existing_dns_is_reachable(&cfg, |ip| routed.contains(&ip)));
-        cfg.dns_mode = Some(TunDnsMode::Disabled);
+        cfg.dns_mode = Some(AdapterDns::Disabled);
         assert!(existing_dns_is_reachable(&cfg, |_| false));
     }
 
     #[test]
     fn adapter_dns_skips_servers_routed_over_another_interface() {
-        let cfg = crate::Config::Str(
+        let cfg: TunOptions = crate::Config::Str(
             "tun: {dns-hijack: ['any:53', '192.168.1.1:53', '1.1.1.1:53', \
              '9.9.9.9:53']}"
                 .into(),
         )
         .try_parse_strict()
         .unwrap()
-        .tun;
+        .tun
+        .into();
         let reachable = Ipv4Addr::new(9, 9, 9, 9);
         assert_eq!(
             dns_server_v4(&cfg, |ip| ip == reachable || ip.is_unspecified()),
@@ -415,7 +422,7 @@ mod tests {
 #[test]
 fn native_dns_is_best_effort() {
     assert!(
-        super::maybe_add_routes(&TunConfig::default(), "missing-test-interface")
+        super::maybe_add_routes(&TunOptions::default(), "missing-test-interface")
             .is_ok()
     );
     let iface = OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
@@ -429,14 +436,15 @@ fn native_dns_is_best_effort() {
         broadcast_v6: None,
         mac_addr: None,
     });
-    let mut cfg = TunConfig {
+    let mut cfg = TunOptions {
         route_all: true,
-        dns_hijack: true,
-        dns_interception: crate::config::config::TunDnsHijack::Udp53,
+        dns_routes: DnsRoutes::Udp53,
         ..Default::default()
     };
     assert!(configure_dns(&cfg, &iface).is_ok());
-    cfg.dns_mode = Some(crate::config::def::TunDnsMode::Hijack);
+    cfg.dns_mode = Some(AdapterDns::Servers(vec![IpAddr::V4(Ipv4Addr::new(
+        198, 18, 0, 2,
+    ))]));
     cfg.gateway = "198.18.0.1/30".parse().unwrap();
     assert!(configure_dns(&cfg, &iface).is_err());
 }

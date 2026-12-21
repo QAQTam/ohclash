@@ -47,7 +47,7 @@ pub use platform::maybe_routes_clean_up;
 
 use tracing::warn;
 
-use crate::config::internal::config::TunConfig;
+use crate::proxy::tun::TunOptions;
 
 use crate::app::net::get_interface_by_name;
 
@@ -66,7 +66,7 @@ fn tun_interface(
 /// profile that manages them has to configure it without touching routes.
 #[cfg(windows)]
 pub(super) fn configure_existing_dns(
-    cfg: &TunConfig,
+    cfg: &TunOptions,
     name: &str,
 ) -> std::io::Result<()> {
     if cfg.dns_mode.is_some() {
@@ -139,7 +139,7 @@ fn spare_unspecified(routes: &[ipnet::IpNet]) -> Vec<ipnet::IpNet> {
 /// our own traffic out with a socket mark or a separate FIB.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn add_routes(
-    cfg: &TunConfig,
+    cfg: &TunOptions,
     tun_iface: &crate::app::net::OutboundInterface,
 ) -> std::io::Result<()> {
     if cfg.route_all {
@@ -166,7 +166,7 @@ fn add_routes(
 /// XNU finds by looking that address up.
 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn add_routes(
-    cfg: &TunConfig,
+    cfg: &TunOptions,
     tun_iface: &crate::app::net::OutboundInterface,
 ) -> std::io::Result<()> {
     let routes = if cfg.route_all {
@@ -190,11 +190,12 @@ fn distinct(mut routes: Vec<ipnet::IpNet>) -> Vec<ipnet::IpNet> {
 }
 
 #[allow(dead_code)]
-pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> {
-    if cfg.route_all
-        || !cfg.routes.is_empty()
-        || (cfg!(windows) && cfg.dns_mode.is_some())
-    {
+pub fn maybe_add_routes(cfg: &TunOptions, tun_name: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let configure_dns = cfg.dns_mode.is_some();
+    #[cfg(not(windows))]
+    let configure_dns = false;
+    if cfg.route_all || !cfg.routes.is_empty() || configure_dns {
         let tun_iface = tun_interface(tun_name)?;
 
         if cfg.route_all {

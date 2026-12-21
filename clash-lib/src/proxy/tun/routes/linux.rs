@@ -17,7 +17,7 @@ use tracing::{info, warn};
 
 use crate::{
     app::net::{OutboundInterface, sys::netlink},
-    config::internal::config::{TunConfig, TunDnsHijack},
+    proxy::tun::{TunOptions, options::DnsRoutes},
 };
 
 /// Protocol id our rules are tagged with, so that they can be told apart from
@@ -154,23 +154,13 @@ fn dport_53(rule: &mut RuleMessage) {
 }
 
 fn change_policy(
-    cfg: &TunConfig,
+    cfg: &TunOptions,
     device: Option<&OutboundInterface>,
 ) -> io::Result<()> {
     let table = cfg.route_table;
-    let mark = cfg.so_mark.map(u32::from);
-    let dns_targets: BTreeSet<_> = match &cfg.dns_interception {
-        TunDnsHijack::Destinations(targets) => targets
-            .iter()
-            .filter(|target| target.port() == 53)
-            .filter_map(|target| {
-                let ip = target.ip();
-                // Netstack addresses contain only the IP and port.
-                (ip.is_unspecified()
-                    || *target == std::net::SocketAddr::from((ip, 53)))
-                .then_some(ip)
-            })
-            .collect(),
+    let mark = cfg.so_mark;
+    let dns_targets: BTreeSet<_> = match &cfg.dns_routes {
+        DnsRoutes::Destinations(targets) => targets.iter().copied().collect(),
         _ => BTreeSet::new(),
     };
     let dns_wildcard = dns_targets.iter().any(IpAddr::is_unspecified);
@@ -207,7 +197,7 @@ fn change_policy(
         })
     });
     // Only override the main table for port-53 traffic we can intercept.
-    if matches!(cfg.dns_interception, TunDnsHijack::Udp53) {
+    if matches!(cfg.dns_routes, DnsRoutes::Udp53) {
         add(&|v6| {
             PolicyEntry::rule(v6, table, "ipproto udp dport 53", |r| {
                 r.attributes
@@ -232,7 +222,7 @@ fn change_policy(
     }
     // Rules added later come first: our own DNS traffic must not reach the
     // port-53 rules above. (`not` would negate their whole selector.)
-    let intercepts_dns = matches!(cfg.dns_interception, TunDnsHijack::Udp53)
+    let intercepts_dns = matches!(cfg.dns_routes, DnsRoutes::Udp53)
         || dns_wildcard
         || !dns_addresses.is_empty();
     // Mark 0 would match every unmarked packet.
@@ -328,13 +318,13 @@ fn only_tagged_rules_are_ours() {
 }
 
 pub fn setup_policy_routing(
-    cfg: &TunConfig,
+    cfg: &TunOptions,
     via: &OutboundInterface,
 ) -> io::Result<()> {
     change_policy(cfg, Some(via))
 }
 
-pub fn maybe_routes_clean_up(cfg: &TunConfig) -> io::Result<()> {
+pub fn maybe_routes_clean_up(cfg: &TunOptions) -> io::Result<()> {
     if cfg.enable && cfg.route_all {
         change_policy(cfg, None)?;
     }
@@ -374,14 +364,15 @@ fn dns_policy_only_overrides_main_for_intercepted_queries() {
         ("false", "uplink", "uplink", "uplink"),
     ] {
         // Interception needs Clash's DNS.
-        let cfg = crate::Config::Str(format!(
-            "dns: {{enable: true}}\ntun: {{enable: true, auto-route: false, \
-             route-all: true, auto-detect-interface: false, route-table: 23458, \
-             dns-hijack: {hijack}}}"
+        let cfg: TunOptions = crate::Config::Str(format!(
+            "dns: {{enable: true, nameserver: [192.0.2.53]}}\ntun: {{enable: true, \
+             auto-route: false, route-all: true, auto-detect-interface: false, \
+             route-table: 23458, dns-hijack: {hijack}}}"
         ))
         .try_parse_strict()
         .unwrap()
-        .tun;
+        .tun
+        .into();
         assert!(cfg.so_mark.is_none());
         setup_policy_routing(&cfg, &iface).unwrap();
         for (destination, protocol, device) in [
@@ -437,16 +428,16 @@ fn our_own_dns_queries_bypass_the_interception() {
     let before = ip(&["rule", "show"]);
     let iface = crate::app::net::get_interface_by_name("lo").unwrap();
     for hijack in [
-        TunDnsHijack::Udp53,
-        TunDnsHijack::Destinations(["0.0.0.0:53".parse().unwrap()].into()),
-        TunDnsHijack::Destinations(["192.0.2.53:53".parse().unwrap()].into()),
+        DnsRoutes::Udp53,
+        DnsRoutes::Destinations(vec![IpAddr::from([0, 0, 0, 0])]),
+        DnsRoutes::Destinations(vec![IpAddr::from([192, 0, 2, 53])]),
     ] {
-        let cfg = TunConfig {
+        let cfg = TunOptions {
             enable: true,
             route_all: true,
             route_table: 23459,
-            so_mark: Some(1234.into()),
-            dns_interception: hijack.clone(),
+            so_mark: Some(1234),
+            dns_routes: hijack.clone(),
             ..Default::default()
         };
         setup_policy_routing(&cfg, &iface).unwrap();
@@ -473,12 +464,12 @@ fn our_own_dns_queries_bypass_the_interception() {
     }
     // With mark 0 there is nothing to tell our queries apart: all are
     // intercepted.
-    let cfg = TunConfig {
+    let cfg = TunOptions {
         enable: true,
         route_all: true,
         route_table: 23459,
-        so_mark: Some(0.into()),
-        dns_interception: TunDnsHijack::Udp53,
+        so_mark: Some(0),
+        dns_routes: DnsRoutes::Udp53,
         ..Default::default()
     };
     setup_policy_routing(&cfg, &iface).unwrap();
@@ -523,11 +514,11 @@ fn marked_sockets_never_route_into_the_tun() {
     // `lo` stands in for the TUN.
     let tun = crate::app::net::get_interface_by_name("lo").unwrap();
     let _tun = ReceivingTun::register(tun.index);
-    let cfg = TunConfig {
+    let cfg = TunOptions {
         enable: true,
         route_all: true,
         route_table: 23460,
-        so_mark: Some(1234.into()),
+        so_mark: Some(1234),
         ..Default::default()
     };
     let (tcp, udp) = (socket2::Protocol::TCP, socket2::Protocol::UDP);
@@ -539,8 +530,8 @@ fn marked_sockets_never_route_into_the_tun() {
     ip(&["route", "del", "default", "dev", "lo", "table", "23460"]);
 
     // DNS on the uplink's own subnet: only port-53 rules send it to the TUN.
-    let cfg = TunConfig {
-        dns_interception: TunDnsHijack::Udp53,
+    let cfg = TunOptions {
+        dns_routes: DnsRoutes::Udp53,
         ..cfg
     };
     setup_policy_routing(&cfg, &tun).unwrap();
@@ -582,7 +573,7 @@ fn partial_policy_setup_preserves_existing_route() {
         ]
     };
     let before = routes();
-    let cfg = TunConfig {
+    let cfg = TunOptions {
         route_table: 23456,
         gateway_v6: Some("fd00::1/64".parse().unwrap()),
         ..Default::default()
@@ -633,12 +624,12 @@ fn cleanup_removes_remaining_rules_after_a_missing_rule() {
     ]);
     // The suppress_prefixlength rule normally installed between them is
     // missing.
-    let cfg = TunConfig {
+    let cfg = TunOptions {
         enable: true,
         route_all: true,
         route_table: 23457,
-        so_mark: Some(1234.into()),
-        dns_interception: TunDnsHijack::Udp53,
+        so_mark: Some(1234),
+        dns_routes: DnsRoutes::Udp53,
         ..Default::default()
     };
     assert!(maybe_routes_clean_up(&cfg).is_err());
@@ -675,12 +666,11 @@ fn setup_replaces_rules_left_by_a_crash() {
             .output();
     }
     let before = ip_rule(&["show"]);
-    let cfg = TunConfig {
+    let cfg = TunOptions {
         enable: true,
         route_all: true,
         route_table: 23458,
-        so_mark: Some(1234.into()),
-        dns_hijack: true,
+        so_mark: Some(1234),
         ..Default::default()
     };
     let iface = crate::app::net::get_interface_by_name("lo").unwrap();

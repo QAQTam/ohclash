@@ -1,9 +1,9 @@
 //! TUN inbound: moves IP packets between the TUN device and the userspace
 //! netstack, and hands the netstack's TCP connections and UDP packets to the
-//! dispatcher.
+//! host handler.
 //!
 //! ```text
-//!            stack_to_tun                    accept_tcp ──► dispatcher
+//!            stack_to_tun                    accept_tcp ──► on_tcp
 //!   TUN  ◄──────────────────  netstack  ──►
 //!        ──────────────────►             ──► handle_inbound_datagram
 //!            tun_to_stack
@@ -34,50 +34,66 @@ use tracing::{debug, error, info, warn};
 #[cfg(windows)]
 use super::{device::Opened, strict_route::Policy};
 
-use crate::{
-    Error,
-    app::{
-        dispatcher::Dispatcher,
-        dns::ThreadSafeDNSResolver,
-        net::{
-            InterfaceSelection, OutboundInterface, ReceivingTun,
-            SharedOutboundInterface,
-        },
-    },
-    config::config::{TunConfig, TunDnsHijack},
-    proxy::tun::{
-        datagram::handle_inbound_datagram,
-        device::open_device,
-        network_watch::{NetworkWatch, NetworkWatcher},
-        routes,
-        stream::handle_inbound_stream,
-    },
+use super::{
+    TunOptions,
+    device::open_device,
+    network_watch::{NetworkWatch, NetworkWatcher},
+    routes,
 };
+use crate::Error;
 
-struct ForwardingTask {
+pub(crate) enum TcpAction<F, L> {
+    Forward(F),
+    Local(L),
+    Drop,
+}
+
+pub(crate) trait TunHandler: Clone + Send + Sync + 'static {
+    fn on_tcp(
+        self,
+        stream: watfaq_netstack::TcpStream,
+    ) -> TcpAction<
+        impl Future<Output = ()> + Send + 'static,
+        impl Future<Output = ()> + Send + 'static,
+    >;
+    fn run_udp(
+        self,
+        socket: watfaq_netstack::UdpSocket,
+    ) -> impl Future<Output = ()> + Send + 'static;
+}
+
+pub(crate) trait TunHost: Clone + Send + Sync + 'static {
+    type Registration: Send + 'static;
+    type Handler: TunHandler;
+    fn register(&self, index: u32) -> Self::Registration;
+    fn bindings(&self) -> NetworkWatch;
+    fn handler(&self) -> impl Future<Output = Self::Handler> + Send;
+}
+
+struct ForwardingTask<G> {
     cancel: CancellationToken,
     /// The device was created by this process, so closing it removes it.
     created: bool,
     /// Kept until its routes are gone.
-    receiving: Option<ReceivingTun>,
+    receiving: Option<G>,
     task: tokio::task::JoinHandle<Result<(), Error>>,
 }
 
-enum TunState {
+enum TunState<G> {
     Disabled,
     Stopped,
     #[cfg(windows)]
     InstallingPolicy {
-        opened: Opened,
+        opened: Opened<G>,
         task: tokio::task::JoinHandle<std::io::Result<Policy>>,
     },
-    Forwarding(ForwardingTask),
-    Stopping(ForwardingTask),
+    Forwarding(ForwardingTask<G>),
+    Stopping(ForwardingTask<G>),
     CleaningUp(tokio::task::JoinHandle<bool>),
 }
 
-impl TunState {
-    async fn stop(&mut self, cfg: &TunConfig) {
+impl<G: Send + 'static> TunState<G> {
+    async fn stop(&mut self, cfg: &TunOptions) {
         #[cfg(windows)]
         if let Some((opened, policy)) = self.finish_policy().await {
             drop(policy);
@@ -117,7 +133,9 @@ impl TunState {
     }
 
     #[cfg(windows)]
-    async fn finish_policy(&mut self) -> Option<(Opened, std::io::Result<Policy>)> {
+    async fn finish_policy(
+        &mut self,
+    ) -> Option<(Opened<G>, std::io::Result<Policy>)> {
         let Self::InstallingPolicy { task, .. } = self else {
             return None;
         };
@@ -136,7 +154,7 @@ impl TunState {
     }
 
     #[cfg(windows)]
-    fn discard_opened(&mut self, cfg: &TunConfig, opened: Opened) {
+    fn discard_opened(&mut self, cfg: &TunOptions, opened: Opened<G>) {
         // No forwarding task has started, so there are no device I/O workers.
         drop(opened.device);
         if opened.created {
@@ -146,9 +164,9 @@ impl TunState {
 
     fn begin_cleanup(
         &mut self,
-        cfg: &TunConfig,
+        cfg: &TunOptions,
         created: bool,
-        receiving: Option<ReceivingTun>,
+        receiving: Option<G>,
     ) {
         #[cfg(not(windows))]
         let _ = created;
@@ -181,25 +199,18 @@ impl TunState {
     }
 }
 
-pub struct TunRunner {
-    cfg: TunConfig,
-    default_interface: SharedOutboundInterface,
-    selection: InterfaceSelection,
-    dispatcher: Arc<Dispatcher>,
-    resolver: ThreadSafeDNSResolver,
-    state: tokio::sync::Mutex<TunState>,
+pub(crate) type TunRunner = Tun<super::handler::ClashHost>;
+
+pub(crate) struct Tun<H: TunHost> {
+    cfg: TunOptions,
+    host: H,
+    state: tokio::sync::Mutex<TunState<H::Registration>>,
     #[cfg(unix)]
     retained_fd: std::sync::OnceLock<Arc<tun_rs::AsyncDevice>>,
 }
 
-impl TunRunner {
-    pub fn new(
-        cfg: TunConfig,
-        default_interface: SharedOutboundInterface,
-        selection: InterfaceSelection,
-        dispatcher: Arc<Dispatcher>,
-        resolver: ThreadSafeDNSResolver,
-    ) -> Self {
+impl<H: TunHost> Tun<H> {
+    pub(super) fn with_host(cfg: TunOptions, host: H) -> Self {
         let state = if cfg.enable {
             TunState::Stopped
         } else {
@@ -207,10 +218,7 @@ impl TunRunner {
         };
         Self {
             cfg,
-            default_interface,
-            selection,
-            dispatcher,
-            resolver,
+            host,
             state: tokio::sync::Mutex::new(state),
             #[cfg(unix)]
             retained_fd: Default::default(),
@@ -221,10 +229,7 @@ impl TunRunner {
         self.start_after(None).await
     }
 
-    async fn start_after(
-        &self,
-        _previous: Option<&SuspendedTun<'_>>,
-    ) -> Result<(), Error> {
+    async fn start_after(&self, _previous: Option<&Self>) -> Result<(), Error> {
         let mut state = self.state.lock().await;
         match &*state {
             TunState::Disabled => return Ok(()),
@@ -244,35 +249,23 @@ impl TunRunner {
         let (opened, policy) = self.prepare_windows(&mut state).await?;
         #[cfg(not(windows))]
         let opened = open_device(
+            |index| self.host.register(index),
             &self.cfg,
             #[cfg(unix)]
             &self.retained_fd,
             #[cfg(unix)]
-            _previous.and_then(|previous| previous.0.retained_fd.get()),
+            _previous.and_then(|previous| previous.retained_fd.get()),
         )
         .await
         .inspect_err(log_init_error)?;
-        if let Some(requested) = self.cfg.stack {
+        if let Some(requested) = &self.cfg.stack {
             info!(
-                "tun.stack={requested:?}: using ClashRS native Rust stack (smoltcp)"
+                "tun.stack={requested}: using ClashRS native Rust stack (smoltcp)"
             );
         }
         let cancel = CancellationToken::new();
-        let network = NetworkWatcher::start(NetworkWatch::new(
-            self.default_interface.clone(),
-            self.dispatcher.default_interface().clone(),
-            self.selection.clone(),
-            self.resolver.clone(),
-        ));
-        let runner = run(
-            opened.device,
-            self.cfg.clone(),
-            self.default_interface.clone(),
-            network,
-            self.dispatcher.clone(),
-            self.resolver.clone(),
-            cancel.clone(),
-        );
+        let network = NetworkWatcher::start(self.host.bindings());
+        let runner = run(opened.device, self.host.clone(), network, cancel.clone());
         #[cfg(windows)]
         let runner = async move {
             // This task owns the dynamic WFP session. Windows removes the
@@ -294,10 +287,12 @@ impl TunRunner {
     #[cfg(windows)]
     async fn prepare_windows(
         &self,
-        state: &mut TunState,
-    ) -> Result<(Opened, Option<Policy>), Error> {
+        state: &mut TunState<H::Registration>,
+    ) -> Result<(Opened<H::Registration>, Option<Policy>), Error> {
         if !matches!(state, TunState::InstallingPolicy { .. }) {
-            let opened = open_device(&self.cfg).await.inspect_err(log_init_error)?;
+            let opened = open_device(|index| self.host.register(index), &self.cfg)
+                .await
+                .inspect_err(log_init_error)?;
             if !self.cfg.strict_route {
                 return Ok((opened, None));
             }
@@ -374,7 +369,7 @@ impl SuspendedTun<'_> {
         &self,
         next: &TunRunner,
     ) -> Result<(), Error> {
-        next.start_after(Some(self)).await
+        next.start_after(Some(self.0)).await
     }
 
     pub(crate) async fn activation_failed(self, next: &TunRunner) {
@@ -389,13 +384,10 @@ impl SuspendedTun<'_> {
     }
 }
 
-async fn run(
+async fn run<H: TunHost>(
     device: Arc<tun_rs::AsyncDevice>,
-    cfg: TunConfig,
-    default_interface: SharedOutboundInterface,
+    host: H,
     mut network: NetworkWatcher,
-    dispatcher: Arc<Dispatcher>,
-    resolver: ThreadSafeDNSResolver,
     cancellation_token: CancellationToken,
 ) -> Result<(), Error> {
     #[cfg(windows)]
@@ -405,7 +397,7 @@ async fn run(
     // changes, so sessions started afterwards bind to the new one. TCP
     // sessions accepted by the old stack end with it.
     let res = loop {
-        let iface = default_interface.read().await.clone();
+        let handler = host.handler().await;
         let generation = CancellationToken::new();
         let _close_streams = generation.clone().drop_guard();
         let (stack, tcp_listener, udp_socket) = watfaq_netstack::NetStack::new();
@@ -419,23 +411,8 @@ async fn run(
         let res = tokio::select! {
             e = stack_to_tun(stack_stream, tun_sink) => Some(Err(e)),
             e = tun_to_stack(tun_stream, stack_sink) => Some(Err(e)),
-            e = accept_tcp(
-                tcp_listener,
-                dispatcher.clone(),
-                iface.clone(),
-                cfg.so_mark,
-                &resolver,
-                &cfg.dns_interception,
-                &generation,
-            ) => Some(Err(e)),
-            () = handle_inbound_datagram(
-                udp_socket,
-                dispatcher.clone(),
-                resolver.clone(),
-                iface,
-                cfg.so_mark,
-                cfg.dns_interception.clone(),
-            ) => Some(Err(stopped("UDP handler"))),
+            e = accept_tcp(tcp_listener, handler.clone(), &generation) => Some(Err(e)),
+            () = handler.run_udp(udp_socket) => Some(Err(stopped("UDP handler"))),
             () = network.rebound() => None,
             () = cancellation_token.cancelled() => {
                 info!("tun stop signal received");
@@ -573,46 +550,34 @@ async fn tun_to_stack(
     stopped("tun -> netstack")
 }
 
-/// Resolves matched DNS connections and dispatches the remaining streams.
+/// Poll local sessions while accepting and scheduling forwarded streams.
 async fn accept_tcp(
     mut listener: watfaq_netstack::TcpListener,
-    dispatcher: Arc<Dispatcher>,
-    default_interface: Option<OutboundInterface>,
-    so_mark: Option<crate::common::socket_mark::SocketMark>,
-    resolver: &ThreadSafeDNSResolver,
-    dns_hijack: &TunDnsHijack,
+    handler: impl TunHandler,
     generation: &CancellationToken,
 ) -> Error {
-    let mut dns_sessions = futures::stream::FuturesUnordered::new();
+    let mut local_sessions = futures::stream::FuturesUnordered::new();
     loop {
         let stream = tokio::select! {
             next = listener.next() => match next {
                 Some(stream) => stream,
                 None => return stopped("TCP listener"),
             },
-            _ = dns_sessions.next(), if !dns_sessions.is_empty() => continue,
+            _ = local_sessions.next(), if !local_sessions.is_empty() => continue,
         };
         debug!(
             "new tun TCP connection: {} -> {}",
             stream.local_addr(),
             stream.remote_addr()
         );
-        if dns_hijack.matches(stream.remote_addr(), crate::session::Network::Tcp) {
-            if dns_sessions.len() < super::dns::MAX_TCP_SESSIONS {
-                dns_sessions.push(async move {
-                    if let Err(e) = super::dns::serve_tcp(stream, resolver).await {
-                        debug!("TUN TCP DNS session ended: {e}");
-                    }
-                });
+        let session = match handler.clone().on_tcp(stream) {
+            TcpAction::Drop => continue,
+            TcpAction::Local(local) => {
+                local_sessions.push(local);
+                continue;
             }
-            continue;
-        }
-        let session = handle_inbound_stream(
-            stream,
-            dispatcher.clone(),
-            default_interface.clone(),
-            so_mark,
-        );
+            TcpAction::Forward(session) => session,
+        };
         let generation = generation.clone();
         tokio::spawn(async move {
             // The stack that accepted the stream is gone once its generation
