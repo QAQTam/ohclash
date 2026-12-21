@@ -4,7 +4,10 @@ use futures::{SinkExt, StreamExt};
 use smoltcp::phy::Device;
 use tokio::io::AsyncReadExt;
 
-use super::{tcp_pipe::CLOSE_TIMEOUT, *};
+use super::{
+    tcp_pipe::{CLOSE_TIMEOUT, CONNECT_TIMEOUT},
+    *,
+};
 use crate::{app::dns::MockClashResolver, proxy::wg::events::PortProtocol};
 
 fn no_lookups() -> ThreadSafeDNSResolver {
@@ -174,6 +177,27 @@ fn dropped_while_connecting_aborts() {
     assert_eq!(net.client().state(), State::SynSent);
     net.pump(Instant::now());
     assert_eq!(net.client().state(), State::Closed);
+}
+
+#[test]
+fn unanswered_handshake_times_out() {
+    let mut net = Net::new();
+    let start = Instant::now();
+    assert_eq!(net.pump(start), Some(start + CONNECT_TIMEOUT));
+    let just_before =
+        start + CONNECT_TIMEOUT - smoltcp::time::Duration::from_secs(1);
+    assert_eq!(net.pump(just_before), Some(start + CONNECT_TIMEOUT));
+    assert_eq!(net.client().state(), State::SynSent);
+    net.pump(start + CONNECT_TIMEOUT);
+    assert_eq!(net.client().state(), State::Closed);
+}
+
+#[test]
+fn handshake_timeout_ends_with_the_handshake() {
+    let mut net = Net::established();
+    let later = Instant::now() + CONNECT_TIMEOUT * 2;
+    assert_eq!(net.pump(later), None);
+    assert_eq!(net.client().state(), State::Established);
 }
 
 #[test]

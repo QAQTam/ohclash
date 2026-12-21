@@ -14,6 +14,9 @@ use tracing::{error, trace, warn};
 
 pub(super) const CLOSE_TIMEOUT: smoltcp::time::Duration =
     smoltcp::time::Duration::from_secs(60);
+/// How long the peer may take to complete the handshake.
+pub(super) const CONNECT_TIMEOUT: smoltcp::time::Duration =
+    smoltcp::time::Duration::from_secs(30);
 
 /// The device end of a TCP `SocketPair`.
 pub(super) struct TcpPipe {
@@ -29,6 +32,8 @@ pub(super) struct TcpPipe {
     /// shrunk while nobody waits on the connection.
     last_queue: usize,
     stalled_since: Option<Instant>,
+    /// When the handshake must be done by.
+    connect_by: Option<Instant>,
     /// Kicks the device when `from_local` has news.
     waker: Waker,
 }
@@ -59,6 +64,7 @@ impl TcpPipe {
             fin_sent: false,
             last_queue: 0,
             stalled_since: None,
+            connect_by: None,
             waker: Arc::new(Kick(kick)).into(),
         }
     }
@@ -200,6 +206,17 @@ impl TcpPipe {
         let orphaned =
             self.from_local.is_closed() && (reader_gone || self.to_local.is_none());
         let mut deadline = None;
+        // smoltcp retransmits the SYN forever, and the caller does not wait
+        // for the handshake: without this its reads and writes would hang.
+        if matches!(socket.state(), State::SynSent | State::SynReceived) {
+            let by = *self.connect_by.get_or_insert(now + CONNECT_TIMEOUT);
+            if now >= by {
+                trace!("tcp handshake timed out, aborting");
+                socket.abort();
+            } else {
+                deadline = Some(by);
+            }
+        }
         if orphaned && socket.is_active() {
             let since = match self.stalled_since {
                 Some(since) if !acked => since,
