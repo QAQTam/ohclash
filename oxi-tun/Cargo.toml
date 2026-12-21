@@ -1,0 +1,51 @@
+[package]
+name = "oxi-tun"
+repository.workspace = true
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+ipnet = "2"
+network-interface = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "time"] }
+tracing = "0.1"
+tun-rs = { version = "2.8.19", features = ["async", "async_framed"] }
+url = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+netlink-packet-core = "0.8"
+netlink-packet-route = "0.28"
+netlink-sys = "0.8"
+
+[target.'cfg(target_os = "freebsd")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+route_manager = "0.2"
+
+[target.'cfg(all(windows, target_env = "msvc", any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+tun-rs = { version = "2.8.19", features = ["wintun-embed"] }
+
+[target.'cfg(windows)'.dependencies]
+scopeguard = "1"
+uuid = { version = "1", features = ["v4", "v5"] }
+windows = { version = "0.62", features = [
+    "Win32_Networking_WinSock",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_System_Rpc",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Security",
+] }
+
+[dev-dependencies]
+anyhow = "1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+scopeguard = "1"
+
+[lints]
+workspace = true

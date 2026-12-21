@@ -14,6 +14,8 @@ mod freebsd_route_msg;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "linux")]
+mod netlink;
 #[cfg(not(any(
     windows,
     target_os = "macos",
@@ -22,7 +24,7 @@ mod macos;
 )))]
 mod other;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 
 #[cfg(target_os = "freebsd")]
 use self::freebsd as platform;
@@ -47,19 +49,20 @@ pub use platform::maybe_routes_clean_up;
 
 use tracing::warn;
 
-use crate::proxy::tun::TunOptions;
+use crate::TunOptions;
+use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 
-use crate::app::net::get_interface_by_name;
-
-fn tun_interface(
-    tun_name: &str,
-) -> std::io::Result<crate::app::net::OutboundInterface> {
-    get_interface_by_name(tun_name).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("tun interface {} not found", tun_name),
-        )
-    })
+fn tun_interface(tun_name: &str) -> std::io::Result<NetworkInterface> {
+    NetworkInterface::show()
+        .map_err(std::io::Error::other)?
+        .into_iter()
+        .find(|iface| iface.name == tun_name)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("tun interface {} not found", tun_name),
+            )
+        })
 }
 
 /// Windows: an adapter that already existed keeps its own DNS settings, so a
@@ -89,11 +92,19 @@ pub(super) fn configure_existing_dns(
 /// default route in place: the two halves of each family.
 #[cfg(any(test, not(any(target_os = "linux", target_os = "freebsd"))))]
 fn all_traffic_routes(v6: bool) -> Vec<ipnet::IpNet> {
-    let mut routes = vec!["0.0.0.0/1", "128.0.0.0/1"];
+    use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let mut routes = vec![
+        IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::UNSPECIFIED, 1)),
+        IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::new(128, 0, 0, 0), 1)),
+    ];
     if v6 {
-        routes.extend(["::/1", "8000::/1"]);
+        routes.extend([
+            IpNet::V6(Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 1)),
+            IpNet::V6(Ipv6Net::new_assert(Ipv6Addr::from_bits(1 << 127), 1)),
+        ]);
     }
-    routes.into_iter().map(|r| r.parse().unwrap()).collect()
+    routes
 }
 
 /// `routes` without 0.0.0.0/8 and ::/8, except the NAT64 prefixes (RFC 6052,
@@ -102,7 +113,8 @@ fn all_traffic_routes(v6: bool) -> Vec<ipnet::IpNet> {
 /// the TUN.
 #[cfg(any(test, target_os = "macos"))]
 fn spare_unspecified(routes: &[ipnet::IpNet]) -> Vec<ipnet::IpNet> {
-    use ipnet::IpNet;
+    use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn subtract(net: IpNet, hole: &IpNet, out: &mut Vec<IpNet>) {
         if hole.contains(&net) {
@@ -112,12 +124,17 @@ fn spare_unspecified(routes: &[ipnet::IpNet]) -> Vec<ipnet::IpNet> {
             out.push(net);
             return;
         }
-        for subnet in net.subnets(net.prefix_len() + 1).unwrap() {
-            subtract(subnet, hole, out);
+        if let Ok(subnets) = net.subnets(net.prefix_len() + 1) {
+            for subnet in subnets {
+                subtract(subnet, hole, out);
+            }
         }
     }
 
-    let holes: [IpNet; 2] = ["0.0.0.0/8".parse().unwrap(), "::/8".parse().unwrap()];
+    let holes = [
+        IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::UNSPECIFIED, 8)),
+        IpNet::V6(Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 8)),
+    ];
     let mut spared = routes.to_vec();
     for hole in &holes {
         let mut out = Vec::new();
@@ -126,8 +143,9 @@ fn spare_unspecified(routes: &[ipnet::IpNet]) -> Vec<ipnet::IpNet> {
         }
         spared = out;
     }
-    for nat64 in ["64:ff9b::/96", "64:ff9b:1::/48"] {
-        let nat64: IpNet = nat64.parse().unwrap();
+    for (segment, prefix) in [(0, 96), (1, 48)] {
+        let addr = Ipv6Addr::new(0x64, 0xff9b, segment, 0, 0, 0, 0, 0);
+        let nat64 = IpNet::V6(Ipv6Net::new_assert(addr, prefix));
         if routes.iter().any(|r| r.contains(&nat64)) {
             spared.push(nat64);
         }
@@ -140,7 +158,7 @@ fn spare_unspecified(routes: &[ipnet::IpNet]) -> Vec<ipnet::IpNet> {
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn add_routes(
     cfg: &TunOptions,
-    tun_iface: &crate::app::net::OutboundInterface,
+    tun_iface: &NetworkInterface,
 ) -> std::io::Result<()> {
     if cfg.route_all {
         return platform::setup_policy_routing(cfg, tun_iface);
@@ -167,7 +185,7 @@ fn add_routes(
 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn add_routes(
     cfg: &TunOptions,
-    tun_iface: &crate::app::net::OutboundInterface,
+    tun_iface: &NetworkInterface,
 ) -> std::io::Result<()> {
     let routes = if cfg.route_all {
         all_traffic_routes(cfg.gateway_v6.is_some())
@@ -219,34 +237,36 @@ mod tests {
 
     use super::{all_traffic_routes, distinct, spare_unspecified};
 
-    fn covered(routes: &[ipnet::IpNet], ip: &str) -> bool {
-        let ip: IpAddr = ip.parse().unwrap();
+    fn covered(routes: &[ipnet::IpNet], ip: IpAddr) -> bool {
         routes.iter().any(|r| r.contains(&ip))
     }
 
     #[test]
-    fn repeated_routes_are_added_once() {
+    fn repeated_routes_are_added_once() -> anyhow::Result<()> {
         let routes: Vec<ipnet::IpNet> = ["10.0.0.0/8", "192.0.2.0/24", "10.0.0.0/8"]
-            .map(|r| r.parse().unwrap())
-            .to_vec();
+            .into_iter()
+            .map(str::parse)
+            .collect::<Result<_, _>>()?;
         assert_eq!(distinct(routes).len(), 2);
+        Ok(())
     }
 
     #[test]
-    fn halves_cover_everything() {
+    fn halves_cover_everything() -> anyhow::Result<()> {
         let routes = all_traffic_routes(true);
         assert_eq!(routes.len(), 4);
         for ip in ["0.0.0.0", "127.0.0.1", "255.255.255.255", "::", "ffff::1"] {
-            assert!(covered(&routes, ip), "{ip}");
+            assert!(covered(&routes, ip.parse()?), "{ip}");
         }
+        Ok(())
     }
 
     #[test]
-    fn sparing_the_unspecified_address_covers_the_rest() {
+    fn sparing_the_unspecified_address_covers_the_rest() -> anyhow::Result<()> {
         let routes = spare_unspecified(&all_traffic_routes(true));
         assert_eq!(routes.len(), 18);
         for ip in ["0.0.0.0", "0.255.255.255", "::", "::1", "::ffff:1.2.3.4"] {
-            assert!(!covered(&routes, ip), "{ip}");
+            assert!(!covered(&routes, ip.parse()?), "{ip}");
         }
         for ip in [
             "1.0.0.0",
@@ -261,7 +281,7 @@ mod tests {
             "fe80::1",
             "ffff::1",
         ] {
-            assert!(covered(&routes, ip), "{ip}");
+            assert!(covered(&routes, ip.parse()?), "{ip}");
         }
         // Without gaps: the IPv4 ranges add up to all but 0.0.0.0/8.
         let v4: u64 = routes
@@ -275,10 +295,11 @@ mod tests {
                 .iter()
                 .all(|r| r.addr().is_ipv4())
         );
+        Ok(())
     }
 
     #[test]
-    fn partial_routes_spare_the_unspecified_address_too() {
+    fn partial_routes_spare_the_unspecified_address_too() -> anyhow::Result<()> {
         let routes: Vec<ipnet::IpNet> = [
             "0.0.0.0/5",
             "0.0.0.0/8",
@@ -286,11 +307,12 @@ mod tests {
             "192.168.0.0/16",
             "::/3",
         ]
-        .map(|r| r.parse().unwrap())
-        .to_vec();
+        .into_iter()
+        .map(str::parse)
+        .collect::<Result<_, _>>()?;
         let spared = spare_unspecified(&routes);
         for ip in ["0.0.0.0", "0.1.2.3", "::"] {
-            assert!(!covered(&spared, ip), "{ip}");
+            assert!(!covered(&spared, ip.parse()?), "{ip}");
         }
         for ip in [
             "1.2.3.4",
@@ -299,12 +321,13 @@ mod tests {
             "1000::1",
             "64:ff9b::1",
         ] {
-            assert!(covered(&spared, ip), "{ip}");
+            assert!(covered(&spared, ip.parse()?), "{ip}");
         }
         // Routes clear of both ranges stay as they are.
-        assert!(spared.contains(&"192.168.0.0/16".parse().unwrap()));
+        assert!(spared.contains(&"192.168.0.0/16".parse()?));
         // NAT64 only where a route covered it.
         let v4_only = spare_unspecified(&routes[..4]);
-        assert!(!covered(&v4_only, "64:ff9b::1"));
+        assert!(!covered(&v4_only, "64:ff9b::1".parse()?));
+        Ok(())
     }
 }

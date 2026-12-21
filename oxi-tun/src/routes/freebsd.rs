@@ -15,10 +15,8 @@ use tracing::{info, warn};
 use super::freebsd_route_msg::{
     Gateway, RTM_ADD, RTM_DELETE, RTM_GET, Request, Route, reply,
 };
-use crate::{
-    app::net::OutboundInterface, common::errors::new_io_error,
-    proxy::tun::TunOptions,
-};
+use crate::TunOptions;
+use network_interface::NetworkInterface;
 
 // FreeBSD uses FIBs (Forwarding Information Bases) for multiple routing
 // tables instead of Linux's policy routing (`ip rule` + `fwmark`).
@@ -363,14 +361,18 @@ fn add_new(fib: u32, dst: (IpNet, u32), gateway: Gateway) -> io::Result<()> {
     }
 }
 
-/// Removes a route, best effort: it may be gone already.
-fn delete(fib: u32, dst: (IpNet, u32)) {
+/// A route already gone counts as removed.
+fn delete(fib: u32, dst: (IpNet, u32)) -> io::Result<()> {
     let route = describe(fib, dst.0, None);
     match route_request(fib, RTM_DELETE, dst, None) {
         Ok(_) => info!("removed route {route}"),
         Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
-        Err(e) => warn!("removing route {route} failed: {e}"),
+        Err(e) => {
+            warn!("removing route {route} failed: {e}");
+            return Err(e);
+        }
     }
+    Ok(())
 }
 
 /// The default route of FIB 0, or `None` if there is none.
@@ -409,8 +411,20 @@ fn restore_stale_state(prev: &FibState) -> io::Result<()> {
         prev.fib,
         format_hop(prev.gw4)
     );
-    let restored = restore_defaults(prev);
-    uninstall_bypass_default(prev.fib, prev.gw4, prev.gw6);
+    restore_fib(prev)
+}
+
+fn restore_fib(prev: &FibState) -> io::Result<()> {
+    let mut restored = restore_defaults(prev);
+    // Try every bypass route, keeping the first error for the caller.
+    for (ipv6, (gw, scope)) in [(false, prev.gw4)]
+        .into_iter()
+        .chain(prev.gw6.map(|g| (true, g)))
+    {
+        restored = restored
+            .and(delete(prev.fib, (default_net(ipv6), 0)))
+            .and(delete(prev.fib, (IpNet::from(gw), scope)));
+    }
     restored?;
     FibState::remove();
     Ok(())
@@ -456,7 +470,7 @@ fn restore_default(
         info!("freebsd tun: FIB 0 has a new {family} default route, keeping it");
         return Ok(());
     }
-    delete(0, (default_net(ipv6), 0));
+    let _ = delete(0, (default_net(ipv6), 0));
     let Some((ip, scope)) = gateway else {
         return Ok(());
     };
@@ -483,7 +497,7 @@ fn set_process_fib(fib: u32) -> io::Result<()> {
     let rc = unsafe { setfib(fib as c_int) };
     if rc != 0 {
         let err = io::Error::last_os_error();
-        return Err(new_io_error(format!("setfib({}) failed: {}", fib, err)));
+        return Err(io::Error::other(format!("setfib({}) failed: {}", fib, err)));
     }
     info!("process default FIB set to {}", fib);
     Ok(())
@@ -540,7 +554,7 @@ fn default_gateway_and_iface(ipv6: bool) -> io::Result<Option<(NextHop, u32)>> {
     match route.gateway {
         Some(gateway) => Ok(Some((gateway, route.index))),
         // E.g. an interface route: it could not be restored.
-        None => Err(new_io_error(format!(
+        None => Err(io::Error::other(format!(
             "unsupported default route, without a gateway, through {}",
             interface_name(route.index)
                 .unwrap_or_else(|| format!("#{}", route.index))
@@ -637,7 +651,7 @@ fn interface_request(name: &str) -> io::Result<(OwnedFd, libc::ifreq)> {
     // SAFETY: an all-zero ifreq is valid.
     let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
     if name.is_empty() || name.contains('\0') || name.len() >= ifr.ifr_name.len() {
-        return Err(new_io_error(format!("invalid tun name: {name:?}")));
+        return Err(io::Error::other(format!("invalid tun name: {name:?}")));
     }
     for (dst, src) in ifr.ifr_name.iter_mut().zip(name.bytes()) {
         *dst = src as std::ffi::c_char;
@@ -655,7 +669,7 @@ fn interface_request(name: &str) -> io::Result<(OwnedFd, libc::ifreq)> {
 
 /// Per-destination route used when `route_all` is disabled (the same role as
 /// the Linux `add_route`). Adds an interface route into the default FIB 0.
-pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> io::Result<()> {
+pub fn add_route(via: &NetworkInterface, dest: &IpNet) -> io::Result<()> {
     let scope = match dest.addr() {
         IpAddr::V6(ip) if ip.is_unicast_link_local() => via.index,
         _ => 0,
@@ -698,17 +712,6 @@ fn install_bypass_default(
     }
 }
 
-/// Tear down [`install_bypass_default`] in best-effort fashion (used by both
-/// full-tun crashes and clean shutdown).
-fn uninstall_bypass_default(fib: u32, gw4: NextHop, gw6: Option<NextHop>) {
-    for (ipv6, (gw, scope)) in
-        [(false, gw4)].into_iter().chain(gw6.map(|g| (true, g)))
-    {
-        delete(fib, (default_net(ipv6), 0));
-        delete(fib, (IpNet::from(gw), scope));
-    }
-}
-
 /// The host's default gateways, captured before FIB 0 changes, with the
 /// interfaces the bypass FIB needs to mark them on-link.
 struct Bypass {
@@ -720,7 +723,7 @@ struct Bypass {
 /// Checked before changing any route.
 pub fn check_route_table(cfg: &TunOptions) -> io::Result<()> {
     if !(1..65535).contains(&cfg.route_table) {
-        return Err(new_io_error(format!(
+        return Err(io::Error::other(format!(
             "route-table {} is not a FreeBSD bypass FIB (1-65534)",
             cfg.route_table
         )));
@@ -740,7 +743,7 @@ fn prepare_bypass(cfg: &TunOptions, strict_v6: bool) -> io::Result<Bypass> {
         restore_stale_state(&prev)?;
     }
     let v4 = default_gateway_and_iface(false)?.ok_or_else(|| {
-        new_io_error(
+        io::Error::other(
             "freebsd tun requires an existing IPv4 default route to back up into \
              the bypass FIB"
                 .to_string(),
@@ -769,7 +772,7 @@ fn prepare_bypass(cfg: &TunOptions, strict_v6: bool) -> io::Result<Bypass> {
 /// the default route, which by then points at the tun.
 pub fn setup_policy_routing(
     tun_cfg: &TunOptions,
-    via: &OutboundInterface,
+    via: &NetworkInterface,
 ) -> io::Result<()> {
     let bypass_fib = tun_cfg.route_table;
     let enable_v6 = tun_cfg.gateway_v6.is_some();
@@ -793,31 +796,27 @@ pub fn setup_policy_routing(
     // state). Without the IPv6 one, IPv6 traffic would bypass the tun.
     let families: &[bool] = if enable_v6 { &[false, true] } else { &[false] };
     let moved = families.iter().try_for_each(|&ipv6| {
-        delete(0, (default_net(ipv6), 0));
+        let _ = delete(0, (default_net(ipv6), 0));
         add(0, (default_net(ipv6), 0), Gateway::Link(via.index))
     });
 
-    // If installing the bypass default fails we must roll FIB 0's default route
-    // back so the host does NOT lose connectivity (the most expensive mistake
-    // this module can make).
-    let set_up =
-        moved.and_then(|()| install_bypass_default(&bypass, bypass_fib, enable_v6));
-    if let Err(e) = set_up {
-        warn!("freebsd tun setup failed, rolling FIB 0 default back: {e}");
-        let restored = restore_defaults(&state);
-        uninstall_bypass_default(bypass_fib, state.gw4, state.gw6);
-        match restored {
-            Ok(()) => FibState::remove(),
-            Err(r) => warn!("freebsd tun: rollback failed, state kept: {r}"),
-        }
-        return Err(e);
-    }
+    finish_setup(&state, moved, &bypass)
+}
 
-    // Push the whole clash process onto the bypass FIB so every outbound socket
-    // it opens hereafter uses the physical gateway directly (no tun loop).
-    set_process_fib(bypass_fib)?;
-
-    Ok(())
+fn finish_setup(
+    state: &FibState,
+    moved: io::Result<()>,
+    bypass: &Bypass,
+) -> io::Result<()> {
+    moved
+        .and_then(|()| install_bypass_default(bypass, state.fib, state.route_all_v6))
+        .and_then(|()| set_process_fib(state.fib))
+        .inspect_err(|e| {
+            warn!("freebsd tun setup failed, rolling back: {e}");
+            if let Err(r) = restore_fib(state) {
+                warn!("freebsd tun: rollback failed, state kept: {r}");
+            }
+        })
 }
 
 /// Partial-tun setup: like `setup_policy_routing` but leaves FIB 0's default
@@ -831,28 +830,22 @@ pub fn setup_policy_routing(
 /// (FreeBSD has no fwmark, so we lean on FIBs instead).
 pub fn setup_partial_fib(
     tun_cfg: &TunOptions,
-    via: &OutboundInterface,
+    via: &NetworkInterface,
 ) -> io::Result<()> {
     let bypass_fib = tun_cfg.route_table;
     // FIB 0's IPv6 default stays: without a usable one, the bypass FIB just
     // has none.
     let bypass = prepare_bypass(tun_cfg, false)?;
-    // Partial mode never moved FIB 0's default, so there is nothing to roll
-    // back on failure — just propagate the error.
-    install_bypass_default(&bypass, bypass_fib, false)?;
-
-    FibState {
+    let state = FibState {
         tun_name: via.name.clone(),
         fib: bypass_fib,
         gw4: bypass.v4.0,
         gw6: bypass.v6.map(|(gw, _)| gw),
         route_all: false,
         route_all_v6: false,
-    }
-    .save()?;
-
-    set_process_fib(bypass_fib)?;
-    Ok(())
+    };
+    state.save()?;
+    finish_setup(&state, Ok(()), &bypass)
 }
 
 /// Reverse the FIB setup performed by `setup_policy_routing` /
@@ -876,20 +869,7 @@ pub fn maybe_routes_clean_up(tun_cfg: &TunOptions) -> io::Result<()> {
     // Sockets opened from now on use FIB 0 again.
     let _ = set_process_fib(0);
 
-    // Restore the original IPv4/IPv6 default route in FIB 0 *only* if we
-    // actually moved it during setup (route_all). Partial mode leaves FIB 0's
-    // default untouched, so reinstalling here would duplicate an existing
-    // route and produce "route already in table" noise.
-    let restored = restore_defaults(&state);
-
-    // Drop the bypass-FIB default route(s) installed by both modes, plus the
-    // on-link host route(s) we added for the gateways (see
-    // install_bypass_default).
-    uninstall_bypass_default(bypass_fib, state.gw4, state.gw6);
-
-    // Kept on failure, so the next setup tries restoring again.
-    restored?;
-    FibState::remove();
+    restore_fib(&state)?;
     info!(
         "freebsd tun routing cleaned up (fib {} restored to 0, route_all={})",
         bypass_fib, state.route_all
@@ -913,10 +893,10 @@ mod tests {
         ROUTES.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn sh(cmd: &str) -> String {
-        let out = Command::new("sh").args(["-c", cmd]).output().unwrap();
-        String::from_utf8_lossy(&out.stdout).into_owned()
-            + &String::from_utf8_lossy(&out.stderr)
+    fn sh(cmd: &str) -> io::Result<String> {
+        let out = Command::new("sh").args(["-c", cmd]).output()?;
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr))
     }
 
     /// `route -n get` for `dst` in `fib`: its gateway and interface.
@@ -924,168 +904,192 @@ mod tests {
         fib: u32,
         family: &str,
         dst: &str,
-    ) -> (Option<String>, Option<String>) {
-        let text = sh(&format!("setfib {fib} route -n get {family} {dst}"));
+    ) -> io::Result<(Option<String>, Option<String>)> {
+        let text = sh(&format!("setfib {fib} route -n get {family} {dst}"))?;
         let field = |name: &str| {
             text.lines()
                 .find_map(|l| l.trim().strip_prefix(name))
                 .map(|v| v.trim().to_string())
         };
-        (field("gateway:"), field("interface:"))
+        Ok((field("gateway:"), field("interface:")))
     }
 
-    fn tun(name: &str) -> OutboundInterface {
-        ensure_tun_device(name).unwrap();
-        sh(&format!("ifconfig {name} up"));
-        crate::app::net::get_interface_by_name(name).unwrap()
+    fn tun(name: &str) -> io::Result<NetworkInterface> {
+        ensure_tun_device(name)?;
+        sh(&format!("ifconfig {name} up"))?;
+        super::super::tun_interface(name)
     }
 
-    fn config(fib: u32, v6: bool) -> TunOptions {
-        TunOptions {
+    fn config(fib: u32, v6: bool) -> anyhow::Result<TunOptions> {
+        Ok(TunOptions {
             enable: true,
             route_all: true,
             route_table: fib,
-            gateway_v6: v6.then(|| "fd00:198:19::1/64".parse().unwrap()),
+            gateway_v6: v6.then(|| "fd00:198:19::1/64".parse()).transpose()?,
             ..Default::default()
-        }
+        })
     }
 
     #[test]
     #[ignore = "requires root in a disposable FreeBSD VM"]
-    fn creates_tun_devices() {
+    fn creates_tun_devices() -> anyhow::Result<()> {
         let _serial = serial();
-        ensure_tun_device("tun91").unwrap();
+        ensure_tun_device("tun91")?;
         assert_ne!(interface_index("tun91"), 0);
         // Again: it exists.
-        ensure_tun_device("tun91").unwrap();
-        destroy_tun_device("tun91").unwrap();
+        ensure_tun_device("tun91")?;
+        destroy_tun_device("tun91")?;
         assert_eq!(interface_index("tun91"), 0);
         // Gone already.
         assert!(destroy_tun_device("tun91").is_err());
         // No cloner by that name, with if_tuntap loaded.
         assert!(ensure_tun_device("clashnope0").is_err());
+        Ok(())
     }
 
     #[test]
-    fn parses_saved_next_hops() {
+    fn parses_saved_next_hops() -> anyhow::Result<()> {
         let lo = interface_index("lo0");
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        assert_eq!(parse_hop("192.0.2.1"), Some((ip("192.0.2.1"), 0)));
-        assert_eq!(parse_hop("fe80::1%lo0"), Some((ip("fe80::1"), lo)));
-        assert_eq!(parse_hop("fe80::1%7"), Some((ip("fe80::1"), 7)));
-        assert_eq!(format_hop((ip("fe80::1"), lo)), "fe80::1%lo0");
+        let ip = |s: &str| s.parse::<IpAddr>();
+        assert_eq!(parse_hop("192.0.2.1"), Some((ip("192.0.2.1")?, 0)));
+        assert_eq!(parse_hop("fe80::1%lo0"), Some((ip("fe80::1")?, lo)));
+        assert_eq!(parse_hop("fe80::1%7"), Some((ip("fe80::1")?, 7)));
+        assert_eq!(format_hop((ip("fe80::1")?, lo)), "fe80::1%lo0");
         // A link-local address needs its interface, and only it has one.
         assert_eq!(parse_hop("fe80::1"), None);
         assert_eq!(parse_hop("fe80::1%nosuch0"), None);
         assert_eq!(parse_hop("fe80::1%65536"), None);
         assert_eq!(parse_hop("192.0.2.1%lo0"), None);
+        Ok(())
     }
 
     #[test]
     #[ignore = "requires root in a disposable FreeBSD VM"]
-    fn reads_the_default_route() {
+    fn reads_the_default_route() -> anyhow::Result<()> {
         let _serial = serial();
-        let (gateway, iface) = route_get(0, "-4", "default");
-        let ((ip, scope), index) =
-            default_gateway_and_iface(false).unwrap().unwrap();
+        let (gateway, iface) = route_get(0, "-4", "default")?;
+        let ((ip, scope), index) = default_gateway_and_iface(false)?
+            .ok_or_else(|| anyhow::anyhow!("missing default gateway"))?;
         assert_eq!(Some(ip.to_string()), gateway);
         assert_eq!(scope, 0);
         assert_eq!(interface_name(index), iface);
         // An empty FIB has none.
-        ensure_fibs(5).unwrap();
+        ensure_fibs(5)?;
         assert!(
             route_request(4, RTM_GET, (default_net(false), 0), None)
                 .is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
         );
+        Ok(())
     }
 
     #[test]
     #[ignore = "requires root in a disposable FreeBSD VM"]
-    fn adds_partial_routes() {
+    fn adds_partial_routes() -> anyhow::Result<()> {
         let _serial = serial();
-        let via = tun("tun92");
+        let via = tun("tun92")?;
         for (dst, family, probe) in [
             ("192.0.2.0/24", "-4", "192.0.2.7"),
             ("198.51.100.9/32", "-4", "198.51.100.9"),
             ("2001:db8::/32", "-6", "2001:db8::7"),
         ] {
-            add_route(&via, &dst.parse().unwrap()).unwrap();
+            add_route(&via, &dst.parse()?)?;
             // Already there.
-            add_route(&via, &dst.parse().unwrap()).unwrap();
+            add_route(&via, &dst.parse()?)?;
             assert_eq!(
-                route_get(0, family, probe).1.as_deref(),
+                route_get(0, family, probe)?.1.as_deref(),
                 Some("tun92"),
                 "{dst}"
             );
         }
-        sh("ifconfig tun92 destroy");
+        sh("ifconfig tun92 destroy")?;
+        Ok(())
     }
 
     #[test]
     #[ignore = "requires root in a disposable FreeBSD VM"]
-    fn policy_routing_moves_and_restores_the_default() {
+    fn policy_routing_moves_and_restores_the_default() -> anyhow::Result<()> {
         let _serial = serial();
-        let before = route_get(0, "-4", "default");
-        let via = tun("tun93");
-        let cfg = config(3, false);
-        setup_policy_routing(&cfg, &via).unwrap();
-        assert_eq!(route_get(0, "-4", "default").1.as_deref(), Some("tun93"));
-        assert_eq!(route_get(3, "-4", "default"), before);
-        assert_eq!(route_get(3, "-4", before.0.as_deref().unwrap()).1, before.1);
-        assert!(sh("sysctl -n net.fibs").trim().parse::<u32>().unwrap() >= 4);
+        let before = route_get(0, "-4", "default")?;
+        let via = tun("tun93")?;
+        let cfg = config(3, false)?;
+        setup_policy_routing(&cfg, &via)?;
+        assert_eq!(route_get(0, "-4", "default")?.1.as_deref(), Some("tun93"));
+        assert_eq!(route_get(3, "-4", "default")?, before);
+        assert_eq!(
+            route_get(
+                3,
+                "-4",
+                before
+                    .0
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("missing gateway"))?
+            )?
+            .1,
+            before.1
+        );
+        assert!(sh("sysctl -n net.fibs")?.trim().parse::<u32>()? >= 4);
 
-        maybe_routes_clean_up(&cfg).unwrap();
-        assert_eq!(route_get(0, "-4", "default"), before);
-        assert_eq!(route_get(3, "-4", "default"), (None, None));
+        maybe_routes_clean_up(&cfg)?;
+        assert_eq!(route_get(0, "-4", "default")?, before);
+        assert_eq!(route_get(3, "-4", "default")?, (None, None));
         assert!(FibState::load().is_none());
-        sh("ifconfig tun93 destroy");
+        sh("ifconfig tun93 destroy")?;
+        Ok(())
     }
 
     #[test]
     #[ignore = "requires root in a disposable FreeBSD VM"]
-    fn setup_restores_what_a_killed_run_left() {
+    fn setup_restores_what_a_killed_run_left() -> anyhow::Result<()> {
         let _serial = serial();
-        let before = route_get(0, "-4", "default");
-        let via = tun("tun94");
-        let cfg = config(3, false);
-        setup_policy_routing(&cfg, &via).unwrap();
+        let before = route_get(0, "-4", "default")?;
+        let via = tun("tun94")?;
+        let cfg = config(3, false)?;
+        setup_policy_routing(&cfg, &via)?;
         // Killed, and its TUN destroyed with it.
-        sh("ifconfig tun94 destroy");
-        assert_eq!(route_get(0, "-4", "default"), (None, None));
+        sh("ifconfig tun94 destroy")?;
+        assert_eq!(route_get(0, "-4", "default")?, (None, None));
 
-        let via = tun("tun95");
-        setup_policy_routing(&cfg, &via).unwrap();
-        assert_eq!(route_get(0, "-4", "default").1.as_deref(), Some("tun95"));
-        assert_eq!(route_get(3, "-4", "default"), before);
-        maybe_routes_clean_up(&cfg).unwrap();
-        assert_eq!(route_get(0, "-4", "default"), before);
-        sh("ifconfig tun95 destroy");
+        let via = tun("tun95")?;
+        setup_policy_routing(&cfg, &via)?;
+        assert_eq!(route_get(0, "-4", "default")?.1.as_deref(), Some("tun95"));
+        assert_eq!(route_get(3, "-4", "default")?, before);
+        maybe_routes_clean_up(&cfg)?;
+        assert_eq!(route_get(0, "-4", "default")?, before);
+        sh("ifconfig tun95 destroy")?;
+        Ok(())
     }
 
     #[test]
     #[ignore = "requires root in a disposable FreeBSD VM with a link-local IPv6 \
                 default route"]
-    fn link_local_ipv6_gateways_survive_the_bypass() {
+    fn link_local_ipv6_gateways_survive_the_bypass() -> anyhow::Result<()> {
         let _serial = serial();
-        let before = route_get(0, "-6", "default");
+        let before = route_get(0, "-6", "default")?;
         assert!(
             before.0.as_deref().is_some_and(|g| g.starts_with("fe80:")),
             "{before:?}"
         );
-        let via = tun("tun96");
-        let cfg = config(3, true);
-        setup_policy_routing(&cfg, &via).unwrap();
-        assert_eq!(route_get(0, "-6", "default").1.as_deref(), Some("tun96"));
-        assert_eq!(route_get(3, "-6", "default"), before);
-        let saved = std::fs::read_to_string(state_file()).unwrap();
+        let via = tun("tun96")?;
+        let cfg = config(3, true)?;
+        setup_policy_routing(&cfg, &via)?;
+        assert_eq!(route_get(0, "-6", "default")?.1.as_deref(), Some("tun96"));
+        assert_eq!(route_get(3, "-6", "default")?, before);
+        let saved = std::fs::read_to_string(state_file())?;
         assert!(
-            saved.contains(&format!("gw6={}", before.0.as_deref().unwrap())),
+            saved.contains(&format!(
+                "gw6={}",
+                before
+                    .0
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("missing gateway"))?
+            )),
             "{saved}"
         );
 
-        maybe_routes_clean_up(&cfg).unwrap();
-        assert_eq!(route_get(0, "-6", "default"), before);
-        assert_eq!(route_get(3, "-6", "default"), (None, None));
-        sh("ifconfig tun96 destroy");
+        maybe_routes_clean_up(&cfg)?;
+        assert_eq!(route_get(0, "-6", "default")?, before);
+        assert_eq!(route_get(3, "-6", "default")?, (None, None));
+        sh("ifconfig tun96 destroy")?;
+        Ok(())
     }
 }

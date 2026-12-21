@@ -32,15 +32,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 #[cfg(windows)]
-use super::{device::Opened, strict_route::Policy};
+use oxi_tun::{Opened, Policy};
 
-use super::{
-    TunOptions,
-    device::open_device,
-    network_watch::{NetworkWatch, NetworkWatcher},
-    routes,
-};
+use super::network_watch::{NetworkWatch, NetworkWatcher};
 use crate::Error;
+use oxi_tun::{TunOptions, open_device};
 
 pub(crate) enum TcpAction<F, L> {
     Forward(F),
@@ -172,7 +168,7 @@ impl<G: Send + 'static> TunState<G> {
         let _ = created;
         #[cfg(windows)]
         let pending = if created {
-            super::device::mark_pending_removal(cfg)
+            oxi_tun::mark_pending_removal(cfg)
         } else {
             None
         };
@@ -180,18 +176,18 @@ impl<G: Send + 'static> TunState<G> {
         // this caller is cancelled while cleanup runs.
         let cfg = cfg.clone();
         *self = Self::CleaningUp(tokio::task::spawn_blocking(move || {
-            if let Err(e) = routes::maybe_routes_clean_up(&cfg) {
+            if let Err(e) = oxi_tun::maybe_routes_clean_up(&cfg) {
                 error!("failed to clean up routes: {e}");
             }
             // Opening the same name before Wintun removes it would reuse the
             // dying adapter.
             #[cfg(windows)]
-            let removed = !created || super::device::wait_until_removed(&cfg);
+            let removed = !created || oxi_tun::wait_until_removed(&cfg);
             #[cfg(not(windows))]
             let removed = true;
             #[cfg(windows)]
             if removed && let Some(pending) = pending {
-                super::device::clear_pending_removal(&pending);
+                oxi_tun::clear_pending_removal(&pending);
             }
             drop(receiving);
             removed
@@ -206,7 +202,7 @@ pub(crate) struct Tun<H: TunHost> {
     host: H,
     state: tokio::sync::Mutex<TunState<H::Registration>>,
     #[cfg(unix)]
-    retained_fd: std::sync::OnceLock<Arc<tun_rs::AsyncDevice>>,
+    retained_fd: std::sync::OnceLock<Arc<oxi_tun::AsyncDevice>>,
 }
 
 impl<H: TunHost> Tun<H> {
@@ -257,6 +253,7 @@ impl<H: TunHost> Tun<H> {
             _previous.and_then(|previous| previous.retained_fd.get()),
         )
         .await
+        .map_err(Error::from)
         .inspect_err(log_init_error)?;
         if let Some(requested) = &self.cfg.stack {
             info!(
@@ -292,6 +289,7 @@ impl<H: TunHost> Tun<H> {
         if !matches!(state, TunState::InstallingPolicy { .. }) {
             let opened = open_device(|index| self.host.register(index), &self.cfg)
                 .await
+                .map_err(Error::from)
                 .inspect_err(log_init_error)?;
             if !self.cfg.strict_route {
                 return Ok((opened, None));
@@ -385,7 +383,7 @@ impl SuspendedTun<'_> {
 }
 
 async fn run<H: TunHost>(
-    device: Arc<tun_rs::AsyncDevice>,
+    device: Arc<oxi_tun::AsyncDevice>,
     host: H,
     mut network: NetworkWatcher,
     cancellation_token: CancellationToken,
@@ -401,9 +399,9 @@ async fn run<H: TunHost>(
         let generation = CancellationToken::new();
         let _close_streams = generation.clone().drop_guard();
         let (stack, tcp_listener, udp_socket) = watfaq_netstack::NetStack::new();
-        let framed = tun_rs::async_framed::DeviceFramed::new(
+        let framed = oxi_tun::async_framed::DeviceFramed::new(
             device.clone(),
-            tun_rs::async_framed::BytesCodec::new(),
+            oxi_tun::async_framed::BytesCodec::new(),
         );
         let (tun_sink, tun_stream) = StreamExt::split::<Bytes>(framed);
         let (stack_sink, stack_stream) = stack.split();
@@ -428,7 +426,7 @@ async fn run<H: TunHost>(
     };
 
     #[cfg(windows)]
-    if let Err(e) = super::device::close_device(&closing_device).await {
+    if let Err(e) = oxi_tun::close_device(&closing_device).await {
         error!("failed to close TUN device: {e}");
     }
 
@@ -859,7 +857,7 @@ async fn interrupted_tun_cleanup_is_completed_before_reopening() {
 async fn external_fd_survives_runner_restart() {
     use std::os::fd::IntoRawFd;
     crate::setup_default_crypto_provider();
-    let fd = tun_rs::DeviceBuilder::new()
+    let fd = oxi_tun::DeviceBuilder::new()
         .name("reloadfd0")
         .build_sync()
         .unwrap()

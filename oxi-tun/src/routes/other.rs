@@ -1,9 +1,10 @@
 use ipnet::IpNet;
 use tracing::warn;
 
-use crate::{app::net::OutboundInterface, proxy::tun::TunOptions};
+use crate::TunOptions;
+use network_interface::NetworkInterface;
 
-pub fn add_route(_: &OutboundInterface, _: &IpNet) -> std::io::Result<()> {
+pub fn add_route(_: &NetworkInterface, _: &IpNet) -> std::io::Result<()> {
     warn!("add_route is not implemented on {}", std::env::consts::OS);
     Ok(())
 }

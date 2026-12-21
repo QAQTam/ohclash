@@ -1,17 +1,14 @@
 mod datagram;
-mod device;
 mod dns;
 mod handler;
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests;
 mod network_watch;
 mod options;
-pub(crate) use device::validate_device_id;
-use options::TunOptions;
-mod routes;
+pub(crate) use oxi_tun::validate_device_id;
 pub mod runner;
 pub(crate) use runner::{TunReload, TunRunner};
 mod stream;
-#[cfg(windows)]
-mod strict_route;
 
 #[cfg(test)]
 mod tests {

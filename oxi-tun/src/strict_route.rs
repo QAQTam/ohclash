@@ -1,5 +1,5 @@
 //! Lifetime-bound Windows Filtering Platform rules for strict TUN routing.
-use crate::proxy::tun::TunOptions;
+use crate::TunOptions;
 use ipnet::Ipv6Net;
 use std::{io, net::Ipv6Addr, os::windows::ffi::OsStrExt, ptr};
 use windows::{
@@ -12,7 +12,7 @@ use windows::{
     core::{GUID, PCWSTR, PWSTR, w},
 };
 
-pub(super) struct Policy(HANDLE);
+pub struct Policy(HANDLE);
 
 // The dynamic engine is an OS handle without thread affinity. Only the owning
 // task closes it.
@@ -100,7 +100,7 @@ fn ipv6_destination(mask: &mut FWP_V6_ADDR_AND_MASK) -> FWPM_FILTER_CONDITION0 {
 }
 
 impl Policy {
-    pub(super) fn install(index: u32, cfg: &TunOptions) -> io::Result<Self> {
+    pub fn install(index: u32, cfg: &TunOptions) -> io::Result<Self> {
         let session = FWPM_SESSION0 {
             flags: FWPM_SESSION_FLAG_DYNAMIC,
             ..Default::default()
@@ -183,7 +183,7 @@ impl Policy {
             )?;
         }
         let blob = app_id;
-        crate::defer! { unsafe { FwpmFreeMemory0((&mut app_id as *mut *mut FWP_BYTE_BLOB).cast()); } };
+        scopeguard::defer! { unsafe { FwpmFreeMemory0((&mut app_id as *mut *mut FWP_BYTE_BLOB).cast()); } };
         let app = condition(
             FWPM_CONDITION_ALE_APP_ID,
             FWP_BYTE_BLOB_TYPE,
@@ -323,12 +323,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ipv6_exceptions_yield_to_dns_protection() -> io::Result<()> {
+    fn ipv6_exceptions_yield_to_dns_protection() -> anyhow::Result<()> {
         let cfg = TunOptions {
             intercept_dns: true,
-            strict_route_ipv6_exclusions: vec![
-                "2001:db8:abcd::1/48".parse().unwrap(),
-            ],
+            strict_route_ipv6_exclusions: vec!["2001:db8:abcd::1/48".parse()?],
             ..Default::default()
         };
         let mut destination_permits = Vec::new();
@@ -391,10 +389,16 @@ mod tests {
                 "::ffff:0:0/96",
                 "2001:db8:abcd::/48"
             ]
-            .map(|network| network.parse::<Ipv6Net>().unwrap())
+            .into_iter()
+            .map(str::parse::<Ipv6Net>)
+            .collect::<Result<Vec<_>, _>>()?
         );
         for (_, weight) in destination_permits {
-            assert!(weight > fallback_weight.unwrap());
+            assert!(
+                weight
+                    > fallback_weight
+                        .ok_or_else(|| anyhow::anyhow!("no fallback filter"))?
+            );
             assert!(dns_weights.iter().all(|&dns| weight < dns));
         }
         assert_eq!(
@@ -444,7 +448,7 @@ mod tests {
                         let mask = *address.conditionValue.Anonymous.v6AddrMask;
                         assert_eq!(
                             Ipv6Addr::from(mask.addr),
-                            "ff02::1:2".parse::<Ipv6Addr>().unwrap()
+                            Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2)
                         );
                         assert_eq!(mask.prefixLength, 128);
                     }
@@ -458,9 +462,10 @@ mod tests {
     }
 
     #[test]
-    fn off_tun_dns_filters_follow_interception_in_both_families() -> io::Result<()> {
+    fn off_tun_dns_filters_follow_interception_in_both_families()
+    -> anyhow::Result<()> {
         let mut cfg = TunOptions {
-            gateway_v6: Some("fdfe:dcba:9876::1/126".parse().unwrap()),
+            gateway_v6: Some("fdfe:dcba:9876::1/126".parse()?),
             ..Default::default()
         };
         for enabled in [false, true] {

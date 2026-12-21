@@ -100,7 +100,8 @@ impl Request {
         }
 
         let mut msg = vec![0u8; HEADER_LEN];
-        let len = u16::try_from(HEADER_LEN + body.len()).expect("a short message");
+        // The body contains at most four sockaddrs of at most 56 bytes each.
+        let len = (HEADER_LEN + body.len()) as u16;
         msg[..2].copy_from_slice(&len.to_ne_bytes());
         msg[2] = RTM_VERSION;
         msg[3] = self.kind;
@@ -126,7 +127,9 @@ pub(super) struct Route {
 /// The answer to request `seq` of process `pid` in `msg`: the route, or the
 /// error the kernel set. `None` if `msg` answers something else.
 pub(super) fn reply(msg: &[u8], pid: i32, seq: i32) -> Option<Result<Route, i32>> {
-    let int = |at: usize| i32::from_ne_bytes(msg[at..at + 4].try_into().unwrap());
+    let int = |at: usize| {
+        i32::from_ne_bytes([msg[at], msg[at + 1], msg[at + 2], msg[at + 3]])
+    };
     if msg.len() < HEADER_LEN
         || usize::from(u16::from_ne_bytes([msg[0], msg[1]])) != msg.len()
         || msg[2] != RTM_VERSION
@@ -181,7 +184,8 @@ fn ip_of(sa: &[u8], index: u32) -> Option<(IpAddr, u32)> {
             }
             let mut scope = sa
                 .get(24..28)
-                .map_or(0, |s| u32::from_ne_bytes(s.try_into().unwrap()));
+                .and_then(|s| s.try_into().ok())
+                .map_or(0, u32::from_ne_bytes);
             // The kernel's own form keeps the interface in the address.
             let embedded = u16::from_be_bytes([ip[2], ip[3]]);
             if scope == 0 {
@@ -254,8 +258,9 @@ mod tests {
     use super::*;
 
     fn header(msg: &[u8]) -> (u16, u8, u8, i32, i32) {
-        let int =
-            |at: usize| i32::from_ne_bytes(msg[at..at + 4].try_into().unwrap());
+        let int = |at: usize| {
+            i32::from_ne_bytes([msg[at], msg[at + 1], msg[at + 2], msg[at + 3]])
+        };
         (
             u16::from_ne_bytes([msg[0], msg[1]]),
             msg[2],
@@ -266,10 +271,10 @@ mod tests {
     }
 
     #[test]
-    fn encodes_a_default_route_through_an_interface() {
+    fn encodes_a_default_route_through_an_interface() -> anyhow::Result<()> {
         let msg = Request {
             kind: RTM_ADD,
-            dst: "0.0.0.0/0".parse().unwrap(),
+            dst: "0.0.0.0/0".parse()?,
             dst_scope: 0,
             gateway: Some(Gateway::Link(7)),
             pid: 42,
@@ -290,15 +295,16 @@ mod tests {
         assert_eq!(u16::from_ne_bytes([sas[1].1[2], sas[1].1[3]]), 7);
         assert_eq!(sas[2].1, sas[0].1);
         assert_eq!(msg.len(), HEADER_LEN + 16 + padded(54) + 16);
+        Ok(())
     }
 
     #[test]
-    fn encodes_host_routes_without_a_netmask() {
+    fn encodes_host_routes_without_a_netmask() -> anyhow::Result<()> {
         let msg = Request {
             kind: RTM_ADD,
-            dst: "fe80::1/128".parse().unwrap(),
+            dst: "fe80::1/128".parse()?,
             dst_scope: 5,
-            gateway: Some(Gateway::Ip("fe80::2".parse().unwrap(), 5)),
+            gateway: Some(Gateway::Ip("fe80::2".parse()?, 5)),
             pid: 1,
             seq: 1,
         }
@@ -306,7 +312,10 @@ mod tests {
         let (_, _, _, flags, addrs) = header(&msg);
         assert_eq!(flags, RTF_UP | RTF_STATIC | RTF_GATEWAY | RTF_HOST);
         assert_eq!(addrs, RTA_DST | RTA_GATEWAY | RTA_IFP);
-        let ifp = sockaddrs(&msg, addrs).nth(2).unwrap().1;
+        let ifp = sockaddrs(&msg, addrs)
+            .nth(2)
+            .ok_or_else(|| anyhow::anyhow!("missing sockaddr"))?
+            .1;
         assert_eq!(ifp[..2], [54, AF_LINK]);
         assert_eq!(u16::from_ne_bytes([ifp[2], ifp[3]]), 5);
         for sa in sockaddrs(&msg, addrs).take(2).map(|(_, sa)| sa) {
@@ -314,13 +323,14 @@ mod tests {
             assert_eq!(&sa[10..12], [0, 5]);
             assert_eq!(sa[24..28], 5u32.to_ne_bytes());
         }
+        Ok(())
     }
 
     #[test]
-    fn encodes_netmasks() {
+    fn encodes_netmasks() -> anyhow::Result<()> {
         let msg = Request {
             kind: RTM_DELETE,
-            dst: "2001:db8:1::7/32".parse().unwrap(),
+            dst: "2001:db8:1::7/32".parse()?,
             dst_scope: 0,
             gateway: None,
             pid: 1,
@@ -331,19 +341,23 @@ mod tests {
         assert_eq!(flags, 0);
         assert_eq!(addrs, RTA_DST | RTA_NETMASK);
         // Without the host bits.
-        let dst = sockaddrs(&msg, addrs).next().unwrap().1;
-        assert_eq!(
-            dst[8..24],
-            "2001:db8::".parse::<Ipv6Addr>().unwrap().octets()
-        );
-        let mask = sockaddrs(&msg, addrs).nth(1).unwrap().1;
+        let dst = sockaddrs(&msg, addrs)
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing sockaddr"))?
+            .1;
+        assert_eq!(dst[8..24], "2001:db8::".parse::<Ipv6Addr>()?.octets());
+        let mask = sockaddrs(&msg, addrs)
+            .nth(1)
+            .ok_or_else(|| anyhow::anyhow!("missing sockaddr"))?
+            .1;
         assert_eq!(&mask[8..14], [0xff, 0xff, 0xff, 0xff, 0, 0]);
+        Ok(())
     }
 
     fn get(gateway: Option<Gateway>) -> Vec<u8> {
         Request {
             kind: RTM_GET,
-            dst: "::/0".parse().unwrap(),
+            dst: IpNet::V6(ipnet::Ipv6Net::default()),
             dst_scope: 0,
             gateway,
             pid: 9,
@@ -360,8 +374,8 @@ mod tests {
     }
 
     #[test]
-    fn decodes_replies() {
-        let gw: IpAddr = "2001:db8::1".parse().unwrap();
+    fn decodes_replies() -> anyhow::Result<()> {
+        let gw: IpAddr = "2001:db8::1".parse()?;
         let msg = answered(get(Some(Gateway::Ip(gw, 0))), 3, RTF_UP | RTF_GATEWAY);
         assert_eq!(
             reply(&msg, 9, 4),
@@ -386,20 +400,40 @@ mod tests {
         let mut failed = msg;
         failed[24..28].copy_from_slice(&3i32.to_ne_bytes());
         assert_eq!(reply(&failed, 9, 4), Some(Err(3)));
+        Ok(())
     }
 
     #[test]
-    fn link_local_gateways_keep_their_interface() {
-        let gw: IpAddr = "fe80::1".parse().unwrap();
+    fn link_local_gateways_keep_their_interface() -> anyhow::Result<()> {
+        let gw: IpAddr = "fe80::1".parse()?;
         let msg = answered(get(Some(Gateway::Ip(gw, 2))), 3, RTF_GATEWAY);
-        assert_eq!(reply(&msg, 9, 4).unwrap().unwrap().gateway, Some((gw, 2)));
+        assert_eq!(
+            reply(&msg, 9, 4),
+            Some(Ok(Route {
+                index: 3,
+                gateway: Some((gw, 2))
+            }))
+        );
         // In `sin6_scope_id` instead.
         let mut msg = answered(get(Some(Gateway::Ip(gw, 0))), 3, RTF_GATEWAY);
         let at = HEADER_LEN + padded(28);
         msg[at + 24..at + 28].copy_from_slice(&2u32.to_ne_bytes());
-        assert_eq!(reply(&msg, 9, 4).unwrap().unwrap().gateway, Some((gw, 2)));
+        assert_eq!(
+            reply(&msg, 9, 4),
+            Some(Ok(Route {
+                index: 3,
+                gateway: Some((gw, 2))
+            }))
+        );
         // Neither: the route's interface.
         let msg = answered(get(Some(Gateway::Ip(gw, 0))), 3, RTF_GATEWAY);
-        assert_eq!(reply(&msg, 9, 4).unwrap().unwrap().gateway, Some((gw, 3)));
+        assert_eq!(
+            reply(&msg, 9, 4),
+            Some(Ok(Route {
+                index: 3,
+                gateway: Some((gw, 3))
+            }))
+        );
+        Ok(())
     }
 }

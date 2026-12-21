@@ -12,6 +12,7 @@ This is a Cargo workspace with the following crates:
 - `clash-lib/` — core library (proxy logic, routing, DNS, API)
 - `clash-dns/` — DNS resolution
 - `clash-netstack/` — network stack
+- `oxi-tun/` — TUN devices and platform routing policies
 - `clash-doc/` — documentation generation
 
 Key directories inside `clash-lib/src/`:

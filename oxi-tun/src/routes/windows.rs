@@ -1,13 +1,7 @@
-use crate::{
-    app::net::OutboundInterface,
-    common::errors::new_io_error,
-    defer,
-    proxy::tun::{
-        TunOptions,
-        options::{AdapterDns, DnsRoutes},
-    },
-};
+use crate::{AdapterDns, DnsRoutes, TunOptions};
 use ipnet::IpNet;
+use network_interface::NetworkInterface;
+use scopeguard::defer;
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -19,9 +13,10 @@ use windows::{
         NetworkManagement::IpHelper::{
             CreateIpForwardEntry2, DNS_INTERFACE_SETTINGS,
             DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6,
-            DNS_SETTING_NAMESERVER, FreeInterfaceDnsSettings, GetIfEntry2,
-            GetInterfaceDnsSettings, IP_ADDRESS_PREFIX, InitializeIpForwardEntry,
-            MIB_IF_ROW2, MIB_IPFORWARD_ROW2, SetInterfaceDnsSettings,
+            DNS_SETTING_NAMESERVER, FreeInterfaceDnsSettings, GetBestRoute2,
+            GetIfEntry2, GetInterfaceDnsSettings, IP_ADDRESS_PREFIX,
+            InitializeIpForwardEntry, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
+            SetInterfaceDnsSettings,
         },
     },
     core::{GUID, PWSTR},
@@ -46,7 +41,7 @@ fn on_link_route(interface_index: u32, dest: &IpNet) -> MIB_IPFORWARD_ROW2 {
     row
 }
 
-pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> io::Result<()> {
+pub fn add_route(via: &NetworkInterface, dest: &IpNet) -> io::Result<()> {
     info!("adding route to destination {} via {}", dest, via.name);
     let row = on_link_route(via.index, dest);
     let result = unsafe { CreateIpForwardEntry2(&row) };
@@ -63,10 +58,10 @@ pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> io::Result<()> {
                 dest, via.name, e
             );
         })
-        .map_err(new_io_error)
+        .map_err(io::Error::other)
 }
 
-fn get_guid(iface: &OutboundInterface) -> io::Result<GUID> {
+fn get_guid(iface: &NetworkInterface) -> io::Result<GUID> {
     let mut if_row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
     if_row.InterfaceIndex = iface.index;
 
@@ -89,7 +84,7 @@ fn get_guid(iface: &OutboundInterface) -> io::Result<GUID> {
 
 pub(super) fn configure_dns(
     cfg: &TunOptions,
-    iface: &OutboundInterface,
+    iface: &NetworkInterface,
 ) -> io::Result<()> {
     let Some(mode) = &cfg.dns_mode else {
         // Legacy dns-hijack: point the adapter at an address that routes into
@@ -139,7 +134,7 @@ fn ipv4_dns_servers(guid: GUID) -> io::Result<String> {
     unsafe { GetInterfaceDnsSettings(guid, &mut settings) }
         .to_hresult()
         .ok()
-        .map_err(new_io_error)?;
+        .map_err(io::Error::other)?;
     let names = settings.NameServer;
     defer! { unsafe { FreeInterfaceDnsSettings(&mut settings) }; }
     // No static list means automatic DNS. Restore it with an empty list.
@@ -179,7 +174,7 @@ fn set_dns(guid: GUID, flags: u32, servers: &str) -> io::Result<()> {
     unsafe { SetInterfaceDnsSettings(guid, &settings) }
         .to_hresult()
         .ok()
-        .map_err(new_io_error)
+        .map_err(io::Error::other)
 }
 
 fn covers_ipv4_default(cfg: &TunOptions) -> bool {
@@ -196,12 +191,12 @@ pub(super) fn adapter_dns_server(
 }
 
 pub(super) fn routes_to_interface(ip: IpAddr, index: u32) -> bool {
-    crate::app::net::sys::route_interface(
-        (ip, 0).into(),
-        socket2::Protocol::UDP,
-        None,
-    )
-    .is_ok_and(|best| best == index)
+    let dst = SocketAddr::new(ip, 0).into();
+    let mut route = MIB_IPFORWARD_ROW2::default();
+    let mut source = Default::default();
+    // SAFETY: all input and output pointers live through the synchronous call.
+    unsafe { GetBestRoute2(None, 0, None, &dst, 0, &mut route, &mut source) }.is_ok()
+        && route.InterfaceIndex == index
 }
 
 pub(super) fn existing_dns_is_reachable(
@@ -216,7 +211,7 @@ pub(super) fn existing_dns_is_reachable(
     }
 }
 
-fn dns_server_v4(
+pub fn dns_server_v4(
     cfg: &TunOptions,
     routed_to_tun: impl Fn(Ipv4Addr) -> bool,
 ) -> Option<Ipv4Addr> {
@@ -253,14 +248,15 @@ fn dns_server_v4(
 
 #[cfg(test)]
 #[test]
-fn split_ipv4_default_triggers_dns_setup() {
+fn split_ipv4_default_triggers_dns_setup() -> anyhow::Result<()> {
     let mut cfg = TunOptions {
-        routes: vec!["0.0.0.0/1".parse().unwrap(), "::/0".parse().unwrap()],
+        routes: vec!["0.0.0.0/1".parse()?, "::/0".parse()?],
         ..Default::default()
     };
     assert!(!covers_ipv4_default(&cfg));
-    cfg.routes.push("128.0.0.0/1".parse().unwrap());
+    cfg.routes.push("128.0.0.0/1".parse()?);
     assert!(covers_ipv4_default(&cfg));
+    Ok(())
 }
 
 pub fn maybe_routes_clean_up(_: &TunOptions) -> std::io::Result<()> {
@@ -274,95 +270,19 @@ mod tests {
     use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
 
     #[test]
-    fn adapter_dns_uses_an_intercepted_ipv4_server() {
-        for (hijack, expected) in [
-            ("true", Some("1.1.1.1")),
-            ("['192.0.2.53:53', '1.1.1.1:53']", Some("1.1.1.1")),
-            ("['any:53']", Some("1.1.1.1")),
-            ("['[::]:53']", Some("1.1.1.1")),
-            ("['tcp://192.0.2.53:53']", Some("192.0.2.53")),
-            (
-                "['192.0.2.53:5353', '198.51.100.53:53']",
-                Some("198.51.100.53"),
-            ),
-            (
-                "['127.0.0.1:53', '224.0.0.1:53', '255.255.255.255:53']",
-                Some("198.18.0.2"),
-            ),
-            ("['198.18.0.1:53']", Some("198.18.0.2")),
-            ("['[2001:db8::53]:53']", Some("198.18.0.2")),
-            ("['any:5353']", Some("198.18.0.2")),
-            ("[]", None),
-            ("false", None),
-        ] {
-            let cfg: TunOptions = crate::Config::Str(format!(
-                "tun: {{gateway: 198.18.0.1/24, dns-hijack: {hijack}}}"
-            ))
-            .try_parse_strict()
-            .unwrap()
-            .tun
-            .into();
-            // The adapter's own DNS is a fallback for nonempty lists, only
-            // when Windows would send traffic for it through this interface.
-            if expected == Some("198.18.0.2") {
-                assert_eq!(
-                    dns_server_v4(&cfg, |ip| ip != Ipv4Addr::new(198, 18, 0, 2)),
-                    None
-                );
-            }
-            assert_eq!(
-                dns_server_v4(&cfg, |_| true),
-                expected.map(|ip| ip.parse().unwrap()),
-                "{hijack}"
-            );
-        }
-        let cfg: TunOptions = crate::Config::Str(
-            "tun: {route-address: [192.0.2.0/24], dns-hijack: ['192.0.2.53:53']}"
-                .into(),
-        )
-        .try_parse_strict()
-        .unwrap()
-        .tun
-        .into();
-        assert_eq!(dns_server_v4(&cfg, |_| true), None);
-    }
-
-    #[test]
-    fn reused_adapter_checks_both_dns_routes_before_writing_either_family() {
-        use crate::config::{config::TunConfig, def::TunDnsMode};
-        let mut cfg: TunOptions = TunConfig {
-            gateway: "198.18.0.1/30".parse().unwrap(),
-            gateway_v6: Some("fd00::1/126".parse().unwrap()),
-            dns_mode: Some(TunDnsMode::Native),
+    fn reused_adapter_checks_both_dns_routes_before_writing_either_family()
+    -> anyhow::Result<()> {
+        let routed: [IpAddr; 2] = ["198.18.0.2".parse()?, "fd00::2".parse()?];
+        let mut cfg = TunOptions {
+            dns_mode: Some(AdapterDns::Servers(routed.to_vec())),
             ..Default::default()
-        }
-        .into();
+        };
         assert!(!existing_dns_is_reachable(&cfg, |ip| ip.is_ipv4()));
         assert!(!existing_dns_is_reachable(&cfg, |ip| ip.is_ipv6()));
-        let routed: [IpAddr; 2] =
-            ["198.18.0.2".parse().unwrap(), "fd00::2".parse().unwrap()];
         assert!(existing_dns_is_reachable(&cfg, |ip| routed.contains(&ip)));
         cfg.dns_mode = Some(AdapterDns::Disabled);
         assert!(existing_dns_is_reachable(&cfg, |_| false));
-    }
-
-    #[test]
-    fn adapter_dns_skips_servers_routed_over_another_interface() {
-        let cfg: TunOptions = crate::Config::Str(
-            "tun: {dns-hijack: ['any:53', '192.168.1.1:53', '1.1.1.1:53', \
-             '9.9.9.9:53']}"
-                .into(),
-        )
-        .try_parse_strict()
-        .unwrap()
-        .tun
-        .into();
-        let reachable = Ipv4Addr::new(9, 9, 9, 9);
-        assert_eq!(
-            dns_server_v4(&cfg, |ip| ip == reachable || ip.is_unspecified()),
-            Some(reachable)
-        );
-        assert_eq!(dns_server_v4(&cfg, |_| false), None);
+        Ok(())
     }
 
     fn ip(address: SOCKADDR_INET) -> IpAddr {
@@ -394,48 +314,43 @@ mod tests {
                     Err(io::Error::from_raw_os_error(87))
                 },
             );
-            assert_eq!(result.unwrap_err().raw_os_error(), Some(87));
+            assert!(result.is_err_and(|e| e.raw_os_error() == Some(87)));
             assert_eq!(ipv4, previous);
         }
     }
 
     #[test]
-    fn wintun_routes_use_network_prefix_and_on_link_next_hop() {
+    fn wintun_routes_use_network_prefix_and_on_link_next_hop() -> anyhow::Result<()>
+    {
         for (cidr, network, next_hop) in [
             ("192.0.2.17/24", "192.0.2.0", "0.0.0.0"),
             ("2001:db8::17/64", "2001:db8::", "::"),
         ] {
-            let dest: IpNet = cidr.parse().unwrap();
+            let dest: IpNet = cidr.parse()?;
             let row = on_link_route(7, &dest);
             assert_eq!(row.InterfaceIndex, 7);
             assert_eq!(row.DestinationPrefix.PrefixLength, dest.prefix_len());
-            assert_eq!(
-                ip(row.DestinationPrefix.Prefix),
-                network.parse::<IpAddr>().unwrap()
-            );
-            assert_eq!(ip(row.NextHop), next_hop.parse::<IpAddr>().unwrap());
+            assert_eq!(ip(row.DestinationPrefix.Prefix), network.parse::<IpAddr>()?);
+            assert_eq!(ip(row.NextHop), next_hop.parse::<IpAddr>()?);
         }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 #[test]
-fn native_dns_is_best_effort() {
+fn native_dns_is_best_effort() -> anyhow::Result<()> {
     assert!(
         super::maybe_add_routes(&TunOptions::default(), "missing-test-interface")
             .is_ok()
     );
-    let iface = OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
+    let iface = NetworkInterface {
         index: u32::MAX,
         name: "missing-test-interface".into(),
-        addr_v4: None,
-        addr_v6: None,
-        netmask_v4: None,
-        netmask_v6: None,
-        broadcast_v4: None,
-        broadcast_v6: None,
+        addr: Vec::new(),
         mac_addr: None,
-    });
+        internal: false,
+    };
     let mut cfg = TunOptions {
         route_all: true,
         dns_routes: DnsRoutes::Udp53,
@@ -445,6 +360,7 @@ fn native_dns_is_best_effort() {
     cfg.dns_mode = Some(AdapterDns::Servers(vec![IpAddr::V4(Ipv4Addr::new(
         198, 18, 0, 2,
     ))]));
-    cfg.gateway = "198.18.0.1/30".parse().unwrap();
+    cfg.gateway = "198.18.0.1/30".parse()?;
     assert!(configure_dns(&cfg, &iface).is_err());
+    Ok(())
 }
