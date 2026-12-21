@@ -82,6 +82,7 @@ mod tests {
             host: url::Host::Ipv4(net::Ipv4Addr::LOCALHOST),
             port: 53,
             net: DNSNetMode::Udp,
+            path: None,
             iface: None,
             default_iface: None,
             proxy,
@@ -317,6 +318,7 @@ mod tests {
                 host: url::Host::Ipv4(net::Ipv4Addr::LOCALHOST),
                 port: listener.local_addr().unwrap().port(),
                 net: DNSNetMode::Tcp,
+                path: None,
                 proxy: Arc::new(proxy::direct::Handler::new("test-proxy")),
                 father: None,
                 iface: None,
@@ -475,6 +477,116 @@ mod tests {
             _ => panic!("unexpected edns option"),
         }
     }
+
+    #[tokio::test]
+    async fn doh_sends_configured_path_and_defaults_to_dns_query()
+    -> anyhow::Result<()> {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        use tokio::net::TcpListener;
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+        let cert_der = CertificateDer::from_pem_slice(cert.cert.pem().as_bytes())?;
+        let key_der = PrivateKeyDer::from_pem_slice(
+            cert.signing_key.serialize_pem().as_bytes(),
+        )?;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der.clone())?;
+        let roots = Arc::new(roots);
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)?;
+        server_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        for (configured, expected) in [
+            (
+                Some("/api-query/custom?client=1".to_owned()),
+                "/api-query/custom?client=1",
+            ),
+            (None, "/dns-query"),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let addr = listener.local_addr()?;
+            let acceptor = acceptor.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+
+            let server = AbortOnDropHandle::new(tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await?;
+                let tls = acceptor.accept(tcp).await?;
+                let mut conn = h2::server::handshake(tls).await?;
+                let (req, mut respond) = match conn.accept().await {
+                    Some(Ok(stream)) => stream,
+                    Some(Err(e)) => return Err(e.into()),
+                    None => anyhow::bail!("h2 connection closed before request"),
+                };
+                let seen = req
+                    .uri()
+                    .path_and_query()
+                    .map(|pq| pq.as_str().to_owned())
+                    .unwrap_or_default();
+                let _ = tx.send(seen);
+
+                let resp_msg = op::Message::new(
+                    0,
+                    op::MessageType::Response,
+                    op::OpCode::Query,
+                );
+                let body = resp_msg.to_vec()?;
+                let resp = http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/dns-message")
+                    .header("content-length", body.len())
+                    .body(())?;
+                let mut send = respond.send_response(resp, false)?;
+                send.send_data(body.into(), true)?;
+                // Wait for the peer to close without failing on teardown
+                // resets.
+                while let Some(Ok(_)) = conn.accept().await {}
+                anyhow::Ok(())
+            }));
+
+            let opts = Opts {
+                father: None,
+                host: url::Host::Domain("localhost".to_owned()),
+                port: addr.port(),
+                net: DNSNetMode::DoH,
+                path: configured,
+                iface: None,
+                default_iface: None,
+                proxy: Arc::new(proxy::direct::Handler::new("test-proxy")),
+                ecs: None,
+                fw_mark: None,
+                rule_dispatch: None,
+            };
+            let runtime = DnsRuntimeProvider::new_direct(None, None);
+            let (client, bg) =
+                build_doh_client(&opts, addr, runtime, roots.clone()).await?;
+            let _bg = AbortOnDropHandle::new(bg);
+
+            // RFC 8484 uses query ID 0 over DoH (hickory-net sets it too).
+            let mut msg =
+                op::Message::new(0, op::MessageType::Query, op::OpCode::Query);
+            msg.add_query(op::Query::query(
+                Name::from_ascii("example.com.")?,
+                RecordType::A,
+            ));
+            let req = DnsRequest::new(msg, DnsRequestOptions::default());
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                client.send(req).first_answer(),
+            )
+            .await??;
+            let seen = tokio::time::timeout(Duration::from_secs(3), rx).await??;
+            assert_eq!(seen, expected);
+            drop(client);
+            server.abort();
+            let _ = server.await;
+        }
+        Ok(())
+    }
 }
 
 impl FromStr for DNSNetMode {
@@ -498,6 +610,9 @@ pub struct Opts {
     pub host: url::Host<String>,
     pub port: u16,
     pub net: DNSNetMode,
+    /// HTTP path (and optional query) for DoH upstreams; `None` defaults to
+    /// `/dns-query`.
+    pub path: Option<String>,
     /// Interface the nameserver config pins this client to.
     pub iface: Option<OutboundInterface>,
     /// Interface to follow when `iface` is unset; read on every reconnect.
@@ -871,6 +986,32 @@ fn tls_server_name(host: &url::Host<String>) -> Result<ServerName<'static>, Erro
     }
 }
 
+async fn build_doh_client(
+    opts: &Opts,
+    addr: net::SocketAddr,
+    runtime: DnsRuntimeProvider,
+    root_store: Arc<rustls::RootCertStore>,
+) -> Result<(client::Client<DnsRuntimeProvider>, JoinHandle<()>), Error> {
+    let mut tls_config = ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    tls_config.alpn_protocols = vec!["h2".into()];
+
+    if !matches!(opts.host, url::Host::Domain(_)) {
+        tls_config
+            .dangerous()
+            .set_certificate_verifier(Arc::new(tls::NoHostnameTlsVerifier::new()));
+    }
+    let path = opts.path.as_deref().unwrap_or("/dns-query");
+    let stream = HttpsClientStream::builder(Arc::new(tls_config), runtime)
+        .build(addr, opts.host.to_string().into(), path.into())
+        .await
+        .map_err(|x| Error::DNSError(x.to_string()))?;
+
+    let (x, y) = client::Client::<DnsRuntimeProvider>::from_sender(stream);
+    Ok((x, tokio::spawn(y)))
+}
+
 async fn dns_stream_builder(
     opts: &Opts,
     net: DNSNetMode,
@@ -922,23 +1063,7 @@ async fn dns_stream_builder(
             Ok(multiplexed_client(stream, sender))
         }
         DNSNetMode::DoH => {
-            let mut tls_config = ClientConfig::builder()
-                .with_root_certificates(GLOBAL_ROOT_STORE.clone())
-                .with_no_client_auth();
-            tls_config.alpn_protocols = vec!["h2".into()];
-
-            if !matches!(opts.host, url::Host::Domain(_)) {
-                tls_config.dangerous().set_certificate_verifier(Arc::new(
-                    tls::NoHostnameTlsVerifier::new(),
-                ));
-            }
-            let stream = HttpsClientStream::builder(Arc::new(tls_config), runtime)
-                .build(addr, opts.host.to_string().into(), "/dns-query".into())
-                .await
-                .map_err(|x| Error::DNSError(x.to_string()))?;
-
-            let (x, y) = client::Client::<DnsRuntimeProvider>::from_sender(stream);
-            Ok((x, tokio::spawn(y)))
+            build_doh_client(opts, addr, runtime, GLOBAL_ROOT_STORE.clone()).await
         }
         DNSNetMode::Dhcp => {
             Err(Error::DNSError("DHCP has its own client".to_owned()))

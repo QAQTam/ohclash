@@ -1960,6 +1960,7 @@ mod tests {
             net: DNSNetMode::Udp,
             host: url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST),
             port: dns.local_addr()?.port(),
+            path: None,
             interface: None,
             proxy: None,
         };

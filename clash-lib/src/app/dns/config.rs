@@ -30,6 +30,9 @@ pub struct NameServer {
     pub net: DNSNetMode,
     pub host: url::Host<String>,
     pub port: u16,
+    /// HTTP path (and optional query) for DoH upstreams; `None` defaults to
+    /// `/dns-query`.
+    pub path: Option<String>,
     pub interface: Option<OutboundInterface>,
     pub proxy: Option<String>,
 }
@@ -282,6 +285,7 @@ impl Config {
             let proxy = Self::parse_outbound_proxy(&url);
             let net: &str;
             let port: u16;
+            let mut path = None;
 
             match url.scheme() {
                 "udp" => {
@@ -299,6 +303,12 @@ impl Config {
                 "https" => {
                     port = url.port().unwrap_or(443);
                     net = "DoH";
+                    let p = url.path();
+                    path = match url.query().filter(|q| !q.is_empty()) {
+                        Some(q) => Some(format!("{p}?{q}")),
+                        None if p != "/" => Some(p.to_owned()),
+                        None => None,
+                    };
                 }
                 "dhcp" => {
                     port = url.port().unwrap_or(0);
@@ -319,6 +329,7 @@ impl Config {
                 host: host.to_owned(),
                 port,
                 net,
+                path,
                 // `auto` follows the outbound interface as it changes.
                 interface: iface
                     .filter(|name| name != "auto")
@@ -1203,6 +1214,39 @@ dns:
             Config::parse_outbound_interface(&url).as_deref(),
             Some("以太网")
         );
+    }
+
+    #[test]
+    fn parse_doh_path_and_query() -> Result<(), Error> {
+        for (server, expected_path, expected_proxy) in [
+            ("https://192.0.2.1", None, None),
+            ("https://192.0.2.1/", None, None),
+            ("https://192.0.2.1/?", None, None),
+            ("https://192.0.2.1/dns-query", Some("/dns-query"), None),
+            (
+                "https://192.0.2.1:8443/api-query/token",
+                Some("/api-query/token"),
+                None,
+            ),
+            (
+                "https://192.0.2.1/custom/dns?client=1#PROXY",
+                Some("/custom/dns?client=1"),
+                Some("PROXY"),
+            ),
+            ("https://192.0.2.1/dns-query?", Some("/dns-query"), None),
+            ("https://192.0.2.1/?token=abc", Some("/?token=abc"), None),
+            ("udp://192.0.2.1/ignored?x=1", None, None),
+        ] {
+            let ns = Config::parse_nameserver(&[server.to_owned()])?;
+            assert_eq!(ns[0].path.as_deref(), expected_path, "{server}");
+            assert_eq!(ns[0].proxy.as_deref(), expected_proxy, "{server}");
+        }
+        // Display must not leak path tokens into logs.
+        let ns = Config::parse_nameserver(&[
+            "https://192.0.2.1/api-query/secret-token".to_owned(),
+        ])?;
+        assert!(!ns[0].to_string().contains("secret-token"));
+        Ok(())
     }
 
     #[test]

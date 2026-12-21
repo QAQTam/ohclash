@@ -147,6 +147,7 @@ impl DhcpClient {
                         net: DNSNetMode::Udp,
                         host: url::Host::Ipv4(s),
                         port: 53,
+                        path: None,
                         interface: self.outbound_interface.clone(),
                         proxy: None,
                     })

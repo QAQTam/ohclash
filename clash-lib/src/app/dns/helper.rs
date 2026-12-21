@@ -48,6 +48,7 @@ pub async fn make_clients(
             host: s.host.clone(),
             port,
             net: s.net.to_owned(),
+            path: s.path.clone(),
             iface: s
                 .interface
                 .clone()

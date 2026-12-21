@@ -58,6 +58,7 @@ impl EnhancedResolver {
                     net: DNSNetMode::Udp,
                     host: url::Host::Ipv4(Ipv4Addr::from_octets([8, 8, 8, 8])),
                     port: 53,
+                    path: None,
                     interface: None,
                     proxy: None,
                 }],
