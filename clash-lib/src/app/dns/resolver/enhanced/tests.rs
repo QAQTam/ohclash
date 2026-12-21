@@ -135,7 +135,12 @@ async fn fake_ip_aaaa_uses_the_ipv4_pool_without_querying_upstream() {
         rule_sets: Default::default(),
     });
     let mut hosts = StringTrie::new();
-    hosts.insert("local.test", Arc::new(vec!["2001:db8::7".parse().unwrap()]));
+    hosts.insert(
+        "local.test",
+        Arc::new(crate::app::dns::config::HostValue::Ips(vec![
+            "2001:db8::7".parse().unwrap(),
+        ])),
+    );
     resolver.hosts = Some(Arc::new(hosts));
     let resolver: crate::app::dns::ThreadSafeDNSResolver = Arc::new(resolver);
 
@@ -1012,9 +1017,16 @@ async fn test_fake_ip_lookup_skipped_for_proxy_server_domain() {
 
 #[tokio::test]
 async fn test_hosts_entry_of_the_other_family_has_no_address() {
+    use crate::app::dns::config::HostValue;
     let mut hosts = crate::common::trie::StringTrie::new();
-    hosts.insert("v4.test", Arc::new(vec!["192.0.2.1".parse().unwrap()]));
-    hosts.insert("v6.test", Arc::new(vec!["2001:db8::1".parse().unwrap()]));
+    hosts.insert(
+        "v4.test",
+        Arc::new(HostValue::Ips(vec!["192.0.2.1".parse().unwrap()])),
+    );
+    hosts.insert(
+        "v6.test",
+        Arc::new(HostValue::Ips(vec!["2001:db8::1".parse().unwrap()])),
+    );
     let mut resolver = EnhancedResolver::new_default().await;
     resolver.hosts = Some(Arc::new(hosts));
     resolver.set_ipv6(true);
@@ -1033,12 +1045,19 @@ async fn test_hosts_entry_of_the_other_family_has_no_address() {
 /// but not `hosts`. The nameservers are never reached.
 #[tokio::test]
 async fn internal_lookups_get_hosts_entries() -> anyhow::Result<()> {
+    use crate::app::dns::config::HostValue;
     let mut hosts = crate::common::trie::StringTrie::new();
     hosts.insert(
         "+.lan.test",
-        Arc::new(vec!["192.0.2.1".parse()?, "2001:db8::1".parse()?]),
+        Arc::new(HostValue::Ips(vec![
+            "192.0.2.1".parse()?,
+            "2001:db8::1".parse()?,
+        ])),
     );
-    hosts.insert("192.0.2.9", Arc::new(vec!["192.0.2.1".parse()?]));
+    hosts.insert(
+        "192.0.2.9",
+        Arc::new(HostValue::Ips(vec!["192.0.2.1".parse()?])),
+    );
     let nameserver = || NameServer {
         net: DNSNetMode::Udp,
         host: url::Host::Ipv4(net::Ipv4Addr::LOCALHOST),
@@ -1085,8 +1104,12 @@ async fn internal_lookups_get_hosts_entries() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn dns_clients_get_hosts_entries_without_fake_ip() -> anyhow::Result<()> {
+    use crate::app::dns::config::HostValue;
     let mut hosts = crate::common::trie::StringTrie::new();
-    hosts.insert("v4.test", Arc::new(vec!["192.0.2.1".parse()?]));
+    hosts.insert(
+        "v4.test",
+        Arc::new(HostValue::Ips(vec!["192.0.2.1".parse()?])),
+    );
     let mut resolver = EnhancedResolver::new_default().await;
     resolver.hosts = Some(Arc::new(hosts));
     resolver.reverse_lookup_cache = Some(Arc::new(tokio::sync::RwLock::new(
@@ -1106,6 +1129,264 @@ async fn dns_clients_get_hosts_entries_without_fake_ip() -> anyhow::Result<()> {
     assert_eq!(resolver.cached_for("192.0.2.1".parse()?).await, None);
     let other = query("other.test.", rr::RecordType::A);
     assert!(resolver.local_response(&other).await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
+-> anyhow::Result<()> {
+    use crate::app::dns::{
+        Client, config::HostValue, helper::build_dns_response_message,
+        server::exchange_with_resolver,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct RecordingUpstream {
+        expected_qname: &'static str,
+        answer_ip: Ipv4Addr,
+        calls: AtomicUsize,
+        saw_edns_and_cd: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Client for RecordingUpstream {
+        fn id(&self) -> String {
+            "recording".to_owned()
+        }
+
+        async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let q = msg.queries.first().unwrap();
+            let got = q.name().to_ascii();
+            if msg.edns.is_some() && msg.metadata.checking_disabled {
+                self.saw_edns_and_cd.store(true, Ordering::SeqCst);
+            }
+            let mut reply = build_dns_response_message(msg, true);
+            if got.eq_ignore_ascii_case("fail.target.example.") {
+                reply.metadata.response_code = op::ResponseCode::ServFail;
+                return Ok(reply);
+            }
+            if got.eq_ignore_ascii_case("missing.target.example.") {
+                reply.metadata.response_code = op::ResponseCode::NXDomain;
+                reply.authorities.push(rr::Record::from_rdata(
+                    rr::Name::from_ascii("target.example.").unwrap(),
+                    60,
+                    rr::RData::NS(rr::rdata::NS(
+                        rr::Name::from_ascii("ns1.target.example.").unwrap(),
+                    )),
+                ));
+                return Ok(reply);
+            }
+            if q.query_type() == rr::RecordType::AAAA {
+                let ip6 = if got.eq_ignore_ascii_case(self.expected_qname) {
+                    "2001:db8::14".parse().unwrap()
+                } else {
+                    "2001:db8::99".parse().unwrap()
+                };
+                reply.add_answer(rr::Record::from_rdata(
+                    q.name().clone(),
+                    60,
+                    rr::RData::AAAA(rr::rdata::AAAA(ip6)),
+                ));
+                return Ok(reply);
+            }
+            let ip = if got.eq_ignore_ascii_case(self.expected_qname) {
+                self.answer_ip
+            } else {
+                Ipv4Addr::new(198, 51, 100, 99)
+            };
+            reply.add_answer(rr::Record::from_rdata(
+                q.name().clone(),
+                60,
+                rr::RData::A(rr::rdata::A(ip)),
+            ));
+            Ok(reply)
+        }
+    }
+
+    let upstream = Arc::new(RecordingUpstream {
+        expected_qname: "relay.target.example.",
+        answer_ip: Ipv4Addr::new(14, 23, 28, 67),
+        calls: AtomicUsize::new(0),
+        saw_edns_and_cd: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    let mut hosts = crate::common::trie::StringTrie::new();
+    hosts.insert(
+        "proxy.example.com",
+        Arc::new(HostValue::Domain("relay.target.example".to_owned())),
+    );
+    hosts.insert(
+        "servfail.example.com",
+        Arc::new(HostValue::Domain("fail.target.example".to_owned())),
+    );
+    hosts.insert(
+        "nx.example.com",
+        Arc::new(HostValue::Domain("missing.target.example".to_owned())),
+    );
+    hosts.insert(
+        "hop1.example.com",
+        Arc::new(HostValue::Domain("hop2.example.com".to_owned())),
+    );
+    hosts.insert(
+        "hop2.example.com",
+        Arc::new(HostValue::Ips(vec![net::IpAddr::V4(Ipv4Addr::new(
+            10, 0, 0, 5,
+        ))])),
+    );
+    hosts.insert(
+        "self.example.com",
+        Arc::new(HostValue::Domain("self.example.com".to_owned())),
+    );
+    hosts.insert(
+        "loop-a.example.com",
+        Arc::new(HostValue::Domain("loop-b.example.com".to_owned())),
+    );
+    hosts.insert(
+        "loop-b.example.com",
+        Arc::new(HostValue::Domain("loop-a.example.com".to_owned())),
+    );
+    for i in 0..9 {
+        hosts.insert(
+            &format!("d{i}.example.com"),
+            Arc::new(HostValue::Domain(format!("d{}.example.com", i + 1))),
+        );
+    }
+    hosts.insert(
+        "d9.example.com",
+        Arc::new(HostValue::Domain("relay.target.example".to_owned())),
+    );
+
+    let mut resolver = EnhancedResolver::with_main(vec![upstream.clone()]);
+    resolver.set_ipv6(true);
+    resolver.hosts = Some(Arc::new(hosts));
+    resolver.reverse_lookup_cache = Some(Arc::new(tokio::sync::RwLock::new(
+        lru_time_cache::LruCache::with_capacity(16),
+    )));
+    let resolver: crate::app::dns::ThreadSafeDNSResolver = Arc::new(resolver);
+
+    // Domain -> external target domain queries upstream for the mapped target.
+    assert_eq!(
+        resolver.resolve_v4("proxy.example.com", false).await?,
+        Some(Ipv4Addr::new(14, 23, 28, 67))
+    );
+    assert_eq!(
+        resolver.resolve_v6("proxy.example.com", false).await?,
+        Some("2001:db8::14".parse()?)
+    );
+    // Domain -> domain -> static IP resolves without hitting upstream.
+    let calls_before_chain = upstream.calls.load(Ordering::SeqCst);
+    assert_eq!(
+        resolver.resolve_v4("hop1.example.com", false).await?,
+        Some(Ipv4Addr::new(10, 0, 0, 5))
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), calls_before_chain);
+
+    // Populate a stale reverse-lookup entry for the relay IP first.
+    let _ = exchange_with_resolver(
+        &resolver,
+        &query("relay.target.example.", rr::RecordType::A),
+    )
+    .await?;
+    assert_eq!(
+        resolver
+            .cached_for(net::IpAddr::V4(Ipv4Addr::new(14, 23, 28, 67)))
+            .await
+            .as_deref(),
+        Some("relay.target.example")
+    );
+
+    // DNS exchange preserves EDNS/CD, returns CNAME + A, and evicts stale
+    // reverse lookup entries.
+    let mut edns_req = query("proxy.example.com.", rr::RecordType::A);
+    edns_req.metadata.checking_disabled = true;
+    edns_req.set_edns(op::Edns::new());
+    let ans = exchange_with_resolver(&resolver, &edns_req).await?;
+    assert!(upstream.saw_edns_and_cd.load(Ordering::SeqCst));
+    assert!(matches!(ans.answers[0].data, rr::RData::CNAME(_)));
+    assert_eq!(
+        EnhancedResolver::ip_list_of_message(&ans),
+        vec![net::IpAddr::V4(Ipv4Addr::new(14, 23, 28, 67))]
+    );
+    assert_eq!(
+        resolver
+            .cached_for(net::IpAddr::V4(Ipv4Addr::new(14, 23, 28, 67)))
+            .await,
+        None
+    );
+
+    // Uncached exchange also honors hosts domain mappings.
+    let uncached = resolver
+        .exchange_uncached(&query("proxy.example.com.", rr::RecordType::A))
+        .await?;
+    assert!(matches!(uncached.answers[0].data, rr::RData::CNAME(_)));
+    assert_eq!(
+        EnhancedResolver::ip_list_of_message(&uncached),
+        vec![net::IpAddr::V4(Ipv4Addr::new(14, 23, 28, 67))]
+    );
+
+    // HTTPS/SVCB queries for hosts aliases are suppressed without hitting
+    // upstream so service-record hints cannot bypass the override.
+    let calls_before_https = upstream.calls.load(Ordering::SeqCst);
+    for qname in [
+        "proxy.example.com.",
+        "_443._https.proxy.example.com.",
+        "hop1.example.com.",
+    ] {
+        let resp =
+            exchange_with_resolver(&resolver, &query(qname, rr::RecordType::HTTPS))
+                .await?;
+        assert_eq!(resp.metadata.response_code, op::ResponseCode::NoError);
+        assert!(resp.answers.is_empty());
+    }
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), calls_before_https);
+
+    // Mapped AAAA queries return empty NOERROR when IPv6 is disabled.
+    resolver.set_ipv6(false);
+    let calls_before_v6_off = upstream.calls.load(Ordering::SeqCst);
+    let aaaa_off = exchange_with_resolver(
+        &resolver,
+        &query("proxy.example.com.", rr::RecordType::AAAA),
+    )
+    .await?;
+    assert_eq!(aaaa_off.metadata.response_code, op::ResponseCode::NoError);
+    assert!(aaaa_off.answers.is_empty());
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), calls_before_v6_off);
+    resolver.set_ipv6(true);
+
+    // Upstream SERVFAIL omits synthetic CNAME.
+    let fail = exchange_with_resolver(
+        &resolver,
+        &query("servfail.example.com.", rr::RecordType::A),
+    )
+    .await?;
+    assert_eq!(fail.metadata.response_code, op::ResponseCode::ServFail);
+    assert!(fail.answers.is_empty());
+
+    // Upstream NXDOMAIN preserves CNAME and authority records.
+    let nx = exchange_with_resolver(
+        &resolver,
+        &query("nx.example.com.", rr::RecordType::A),
+    )
+    .await?;
+    assert_eq!(nx.metadata.response_code, op::ResponseCode::NXDomain);
+    assert!(matches!(nx.answers[0].data, rr::RData::CNAME(_)));
+    assert_eq!(nx.authorities.len(), 1);
+
+    // Self-cycle, multi-hop cycle, and excessive depth fall back cleanly.
+    assert_eq!(
+        resolver.resolve_v4("self.example.com", false).await?,
+        Some(Ipv4Addr::new(198, 51, 100, 99))
+    );
+    assert_eq!(
+        resolver.resolve_v4("loop-a.example.com", false).await?,
+        Some(Ipv4Addr::new(198, 51, 100, 99))
+    );
+    assert_eq!(
+        resolver.resolve_v4("d0.example.com", false).await?,
+        Some(Ipv4Addr::new(198, 51, 100, 99))
+    );
     Ok(())
 }
 

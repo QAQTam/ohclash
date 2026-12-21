@@ -137,14 +137,17 @@ pub trait ClashResolver: Sync + Send {
         false
     }
     fn fake_ip_enabled(&self) -> bool;
-    /// Whether `host` is eligible for a fake IP. This includes names set in
-    /// `hosts`: their upstream service records could bypass that override.
+    /// Whether `host` is eligible for a fake IP. Names overridden by `hosts`
+    /// return `false` here; their HTTPS/SVCB service records are suppressed by
+    /// [`Self::local_response`] so upstream address hints cannot bypass the
+    /// override.
     async fn answers_with_fake_ip(&self, _host: &str) -> bool {
         false
     }
 
-    /// The reply to an A or AAAA query from `hosts` or the fake-IP pool. `None`
-    /// means the query has to be forwarded upstream.
+    /// The reply to an A or AAAA query from `hosts` or the fake-IP pool, or an
+    /// empty NOERROR reply suppressing HTTPS/SVCB queries for `hosts`
+    /// overrides. `None` means the query has to be forwarded upstream.
     async fn local_response(&self, _request: &op::Message) -> Option<op::Message> {
         None
     }
