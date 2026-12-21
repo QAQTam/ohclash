@@ -15,7 +15,7 @@ impl DesugarAction for TopLevelPortsToListeners {
             |port: Option<Port>,
              protocol: &str,
              build: fn(CommonInboundOpts) -> InboundOpts| {
-                let Some(Port(port)) = port else {
+                let Some(Port(port)) = port.filter(|Port(p)| *p != 0) else {
                     return;
                 };
                 let listener = |allow_lan| {
@@ -187,6 +187,42 @@ listeners:
         let mut config = Config::default();
         config.desugar()?;
         assert!(config.listeners.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn zero_ports_are_disabled_and_consumed() -> anyhow::Result<()> {
+        let mut config = r#"
+port: 0
+socks-port: 0
+mixed-port: 0
+redir-port: 0
+tproxy-port: 0
+"#
+        .parse::<Config>()?;
+
+        config.desugar()?;
+        assert!(config.port.is_none());
+        assert!(config.socks_port.is_none());
+        assert!(config.mixed_port.is_none());
+        assert_eq!(config.redir_port.is_none(), cfg!(feature = "redir"));
+        assert_eq!(config.tproxy_port.is_none(), cfg!(feature = "tproxy"));
+        assert!(config.listeners.is_none());
+
+        let mut mixed = r#"
+port: 0
+socks-port: 0
+mixed-port: 7890
+redir-port: 0
+tproxy-port: 0
+"#
+        .parse::<Config>()?;
+
+        mixed.desugar()?;
+        let listeners = mixed.listeners.context("missing listeners")?;
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0].common_opts().name, "MIXED-IN");
+        assert_eq!(listeners[0].common_opts().port, 7890);
         Ok(())
     }
 }
