@@ -1,6 +1,9 @@
-use crate::{Packet, packet::IpPacket};
+use crate::{
+    Packet,
+    log_shim::{debug, trace},
+    packet::IpPacket,
+};
 use etherparse::PacketBuilder;
-use log::{debug, trace};
 use std::net::SocketAddr;
 use tokio::sync::mpsc;
 

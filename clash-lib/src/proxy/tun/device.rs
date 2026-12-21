@@ -24,13 +24,7 @@ pub(super) struct Opened {
 
 impl Opened {
     fn new(device: Arc<tun_rs::AsyncDevice>, created: bool) -> Self {
-        // `tun-rs` has no `if_index` on OpenHarmony.
-        #[cfg(target_env = "ohos")]
-        let index =
-            std::io::Result::<u32>::Err(std::io::ErrorKind::Unsupported.into());
-        // A device handed over as a file descriptor may not tell its index.
-        #[cfg(not(target_env = "ohos"))]
-        let index = device.if_index().inspect_err(|e| {
+        let index = interface_index(&device).inspect_err(|e| {
             tracing::warn!("cannot tell the TUN's interface index: {e}");
         });
         let receiving = index.as_ref().ok().copied().map(ReceivingTun::register);
@@ -42,6 +36,32 @@ impl Opened {
             receiving,
         }
     }
+}
+
+/// tun-rs can only tell the interface index on these platforms; iOS and tvOS
+/// hand the descriptor over without a name to look up.
+#[cfg(any(
+    windows,
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+))]
+fn interface_index(device: &tun_rs::AsyncDevice) -> std::io::Result<u32> {
+    device.if_index()
+}
+
+#[cfg(not(any(
+    windows,
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+)))]
+fn interface_index(_device: &tun_rs::AsyncDevice) -> std::io::Result<u32> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// Where the TUN device comes from, parsed from `tun.device-id`.

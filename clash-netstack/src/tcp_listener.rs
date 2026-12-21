@@ -1,10 +1,14 @@
 use crate::{
-    Packet, device::NetstackDevice, kick::StackKick, packet::IpPacket,
-    ring_buffer::LockFreeRingBuffer, tcp_close_state::TcpCloseState,
+    Packet,
+    device::NetstackDevice,
+    kick::StackKick,
+    log_shim::{error, trace, warn},
+    packet::IpPacket,
+    ring_buffer::LockFreeRingBuffer,
+    tcp_close_state::TcpCloseState,
     tcp_stream::TcpStream,
 };
 use futures::task::AtomicWaker;
-use log::{error, trace, warn};
 use smoltcp::{
     iface::Interface,
     socket::tcp,
@@ -13,8 +17,13 @@ use smoltcp::{
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 
-const DEFAULT_TCP_SEND_BUFFER_SIZE: u32 = 256 * 1024; // 256 KiB
-const DEFAULT_TCP_RECV_BUFFER_SIZE: u32 = 256 * 1024; // 256 KiB
+// Each local TCP flow has two smoltcp buffers and two application rings.
+// Keep the extension's budget bounded without shrinking the desktop window.
+const TCP_BUFFER_SIZE: usize = if cfg!(target_os = "ios") {
+    64 * 1024
+} else {
+    256 * 1024
+};
 /// How long a new socket may wait in Listen for its SYN to be processed.
 const LISTEN_GRACE: Duration = Duration::from_secs(10);
 /// How often the stack still polls while waiting for room in a full
@@ -32,8 +41,8 @@ const SYN_TRACK_MAX: usize = 10_000;
 /// listening).
 fn new_tcp_socket() -> tcp::Socket<'static> {
     let mut socket = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0u8; DEFAULT_TCP_RECV_BUFFER_SIZE as usize]),
-        tcp::SocketBuffer::new(vec![0u8; DEFAULT_TCP_SEND_BUFFER_SIZE as usize]),
+        tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER_SIZE]),
+        tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER_SIZE]),
     );
     socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(28)));
     socket.set_timeout(Some(smoltcp::time::Duration::from_secs(
@@ -72,13 +81,9 @@ impl TcpStreamHandle {
         Self {
             peer,
             dst,
-            recv_buffer: LockFreeRingBuffer::new(
-                DEFAULT_TCP_RECV_BUFFER_SIZE as usize,
-            ),
+            recv_buffer: LockFreeRingBuffer::new(TCP_BUFFER_SIZE),
             recv_waker: AtomicWaker::new(),
-            send_buffer: LockFreeRingBuffer::new(
-                DEFAULT_TCP_SEND_BUFFER_SIZE as usize,
-            ),
+            send_buffer: LockFreeRingBuffer::new(TCP_BUFFER_SIZE),
             send_waker: AtomicWaker::new(),
             close: TcpCloseState::new(),
         }
@@ -631,7 +636,7 @@ impl TcpListener {
                         // remaining data from send_buffer into smoltcp's TX
                         // buffer, then initiate a graceful FIN.  We must NOT
                         // remove the socket immediately — doing so discards all
-                        // data still queued in smoltcp's TX ring (up to 256 KB)
+                        // data still queued in smoltcp's TX ring
                         // and causes the "last ~512 KB missing" stall.
                         let buf = &socket_control.send_buffer;
                         while socket.can_send() && !buf.is_empty() {

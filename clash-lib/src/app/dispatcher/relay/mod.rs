@@ -8,6 +8,14 @@ use tokio::sync::oneshot::Receiver;
 mod copy;
 #[cfg(all(target_os = "linux", feature = "zero_copy"))]
 mod splice;
+
+/// iOS default relay buffer, sized for the Network Extension memory limit.
+pub(super) const SMALL_BUFFER_SIZE: usize = 16 * 1024;
+// SS2022 (AEAD-2022) MAX_PACKET_SIZE is 0xFFFF (65535 bytes). Using a relay
+// buffer smaller than that forces the cipher to split every full packet into
+// multiple smaller encrypted chunks, multiplying encrypt/decrypt overhead.
+// Classic AEAD ciphers cap at 0x3FFF (16383 bytes) so they are unaffected.
+pub(super) const DEFAULT_BUFFER_SIZE: usize = 64 * 1024;
 pub use copy::copy_buf_bidirectional_with_timeout;
 #[cfg(all(target_os = "linux", feature = "zero_copy"))]
 use splice::zero_copy_bidirectional;
@@ -116,6 +124,7 @@ mod tests {
         (mut client, a): (impl ProxyStream, impl ProxyStream + 'static),
         (b, mut server): (impl ProxyStream + 'static, impl ProxyStream),
         accepted: u64,
+        size: usize,
     ) -> anyhow::Result<()> {
         let manager = StatisticsManager::new();
         let (tracker, closed) =
@@ -126,7 +135,7 @@ mod tests {
             Box::new(b),
             tracker,
             closed,
-            4096,
+            size,
             Duration::from_secs(10),
             Duration::from_secs(10),
         ));
@@ -161,9 +170,13 @@ mod tests {
 
     #[tokio::test]
     async fn buffered_copy_counts_and_ends_on_manager_close() -> anyhow::Result<()> {
-        count_then_close(duplex(64), duplex(64), 10).await?;
-        // The write to the outbound is stuck when the manager closes.
-        count_then_close(duplex(64), duplex(4), 4).await
+        // a custom size and both pooled defaults
+        for size in [4096, SMALL_BUFFER_SIZE, DEFAULT_BUFFER_SIZE] {
+            count_then_close(duplex(64), duplex(64), 10, size).await?;
+            // The write to the outbound is stuck when the manager closes.
+            count_then_close(duplex(64), duplex(4), 4, size).await?;
+        }
+        Ok(())
     }
 
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
@@ -176,6 +189,12 @@ mod tests {
             let c = TcpStream::connect(l.local_addr()?).await?;
             Ok((c, l.accept().await?.0))
         }
-        count_then_close(tcp_pair().await?, tcp_pair().await?, 10).await
+        count_then_close(
+            tcp_pair().await?,
+            tcp_pair().await?,
+            10,
+            DEFAULT_BUFFER_SIZE,
+        )
+        .await
     }
 }

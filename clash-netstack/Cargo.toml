@@ -8,12 +8,12 @@ authors.workspace = true
 homepage.workspace = true
 
 [features]
-default = []
+default = ["log"]
+log = ["dep:log", "smoltcp/log"]
 
 [dependencies]
 smoltcp = { version = "0.14", default-features = false, features = [
     "std",
-    "log",
     "medium-ip",
     "proto-ipv4",
     "proto-ipv6",
@@ -27,12 +27,13 @@ smoltcp = { version = "0.14", default-features = false, features = [
 bytes = "1.11"
 tokio = { version = "1.52", features = ["full"] }
 futures = "0.3"
-log = "0.4"
+log = { version = "0.4", optional = true }
 rand = "0.10"
 etherparse = "0.21"
 
 
 [dev-dependencies]
+log = "0.4"
 tun-rs = { version = "2", features = ["async", "async_framed"] }
 ipnet = "2"
 socket2 = { version = "0.6", features = ["all"] }

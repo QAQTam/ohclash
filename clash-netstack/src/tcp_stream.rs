@@ -1,5 +1,4 @@
-use crate::{kick::StackKick, tcp_listener::TcpStreamHandle};
-use log::trace;
+use crate::{kick::StackKick, log_shim::trace, tcp_listener::TcpStreamHandle};
 use std::{
     io::{Error, ErrorKind},
     net::SocketAddr,

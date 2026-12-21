@@ -137,8 +137,9 @@ rust-embed = { version = "8", optional = true }
 
 # TUN
 tun-rs = { version = "2.8.19", features = ["async", "async_framed"], optional = true }
-watfaq-netstack = { path = "../clash-netstack", optional = true }
-smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-udp", "socket-tcp"], optional = true }
+# Logging is enabled for every target except iOS, below.
+watfaq-netstack = { path = "../clash-netstack", optional = true, default-features = false }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-udp", "socket-tcp"], optional = true }
 
 # WireGuard
 boringtun = { version = "0.1.0", git = "https://github.com/oxi-proxy/boring-noise.git", rev = "9ddf1b5", package = "boring-noise", optional = true, default-features = false, features = ["aws-lc-rs"] }
@@ -156,7 +157,7 @@ educe = "0.8"
 # DNS
 watfaq-dns = { path = "../clash-dns" }
 hickory-net = { version = "0.26", default-features = false, features = ["https-aws-lc-rs"] }
-hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
+hickory-resolver = { version = "0.26", default-features = false, features = ["tokio"] }
 hickory-proto = { version = "0.26", default-features = false }
 
 dhcproto = { git = "https://github.com/bluecatengineering/dhcproto", rev = "eece41c9a13b0e4912fb9a8f08401ab01b4123d4" }
@@ -165,7 +166,11 @@ ssh-key = { version = "0.6", features = ["std"] }
 rand = "0.10"
 tracing = "0.1"
 
-shadowsocks = { version = "1.25", optional = true, features = ["aead-cipher-2022", "stream-cipher", "aead-cipher-extra"] }
+# Default features are restored for every target except iOS, below. iOS drops
+# `hickory-dns`: it pulls hickory-resolver's `system-config`, which calls the
+# macOS-only SCDynamicStoreCopyProxies. clash dials and resolves for
+# shadowsocks itself, so shadowsocks' own resolver is never used.
+shadowsocks = { version = "1.25", optional = true, default-features = false, features = ["aead-cipher", "aead-cipher-2022", "stream-cipher", "aead-cipher-extra"] }
 maxminddb = "0.33"
 public-suffix = "0.1"
 murmur3 = "0.5"
@@ -275,6 +280,15 @@ nix = { version = "0.32.0", features = ["net", "uio"], optional = true }
 
 [target.'cfg(macos)'.dependencies]
 security-framework = "3.7.0"
+
+# system-config calls the macOS-only SCDynamicStoreCopyProxies. Enable on all
+# platforms except iOS.
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+hickory-resolver = { version = "0.26", default-features = false, features = ["system-config"] }
+shadowsocks = { version = "1.25", optional = true }
+# iOS leaves out netstack and smoltcp logging to keep the Network Extension small.
+watfaq-netstack = { path = "../clash-netstack", optional = true, features = ["log"] }
+smoltcp = { version = "0.14", default-features = false, features = ["log"], optional = true }
 
 [target.'cfg(target_os="ios")'.dependencies]
 tracing-oslog = "0.3"

@@ -82,13 +82,36 @@ pub struct TrackerInfo {
     pub user_upload: AtomicU64,
     #[serde(skip)]
     pub user_download: AtomicU64,
+    #[serde(skip)]
+    pub(crate) last_activity: AtomicU64,
 }
 
 impl TrackerInfo {
+    fn touch(&self, mgr: &Manager) {
+        if mgr.live_admission_limit.is_some() {
+            let tick = mgr.activity_tick.load(Ordering::Relaxed);
+            if self.last_activity.load(Ordering::Relaxed) < tick {
+                self.last_activity.fetch_max(tick, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn eviction_key(&self, tick: u64) -> (bool, bool, u64, u64) {
+        let last = self.last_activity.load(Ordering::Relaxed);
+        let recent = tick.saturating_sub(last) < 5;
+        let tcp = self.session_holder.network != crate::session::Network::Udp;
+        let bytes = self
+            .upload_total
+            .load(Ordering::Relaxed)
+            .saturating_add(self.download_total.load(Ordering::Relaxed));
+        (recent, tcp, last, bytes)
+    }
+
     pub fn account_download(&self, mgr: &Manager, n: usize) {
         if n == 0 {
             return;
         }
+        self.touch(mgr);
         mgr.push_downloaded(n);
         self.download_total
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
@@ -102,6 +125,7 @@ impl TrackerInfo {
         if n == 0 {
             return;
         }
+        self.touch(mgr);
         mgr.push_uploaded(n);
         self.upload_total
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
@@ -224,6 +248,10 @@ pub struct Manager {
     mem_hard_ratio_x100: AtomicU64,
     /// Cached memory usage in bytes, periodically refreshed by the ticker.
     mem_usage_cached: AtomicU64,
+    // Opt-in for extensions that reclaim caches before refusing new traffic.
+    live_admission_limit: Option<u64>,
+    rejected_since_sample: AtomicU64,
+    activity_tick: AtomicU64,
     // Spawn after the manager has an Arc so the worker can upgrade its Weak.
     ticker: OnceLock<Mutex<TickerState>>,
 }
@@ -248,6 +276,26 @@ const DEFAULT_HARD_RATIO_X100: u64 = 200;
 /// When Hard mode fires, close this fraction of connections (20%).
 const HARD_CLOSE_FRACTION_NUM: u64 = 20;
 const HARD_CLOSE_FRACTION_DEN: u64 = 100;
+
+fn hard_threshold(limit: u64, ratio_x100: u64) -> u64 {
+    (limit as u128 * ratio_x100 as u128 / 100).min(u64::MAX as u128) as u64
+}
+
+fn rejected_sample(
+    limit: u64,
+    cached: u64,
+    live_limit: Option<u64>,
+    measure: impl FnOnce() -> u64,
+) -> Option<(u64, u64)> {
+    let (current, threshold) = match live_limit {
+        Some(hard) => match measure() {
+            0 => (cached, limit), // measurement unavailable
+            current => (current, hard),
+        },
+        None => (cached, limit),
+    };
+    (current > threshold).then_some((current, threshold))
+}
 
 impl Manager {
     pub fn new() -> Arc<Self> {
@@ -301,6 +349,10 @@ impl Manager {
             Err(_) => DEFAULT_HARD_RATIO_X100,
         };
 
+        // Opt-in: CLASH_RS_MEM_ADMIT_UNTIL_HARD=1 keeps admitting new
+        // connections until freshly measured usage passes the Hard threshold,
+        // instead of rejecting at 1x the limit. Caches are still cleared at
+        // 1x. Only applies with `:hard` and a ratio above 1.
         let manager = Arc::new(Self {
             connections: Default::default(),
             closed_flows: std::sync::Mutex::new(ClosedFlows {
@@ -319,6 +371,13 @@ impl Manager {
             dns_resolver: RwLock::new(None),
             mem_hard_ratio_x100: AtomicU64::new(hard_ratio_x100),
             mem_usage_cached: AtomicU64::new(0),
+            live_admission_limit: (mode == MemLimitMode::Hard
+                && hard_ratio_x100 > 100
+                && std::env::var("CLASH_RS_MEM_ADMIT_UNTIL_HARD").as_deref()
+                    == Ok("1"))
+            .then(|| hard_threshold(limit_bytes, hard_ratio_x100)),
+            rejected_since_sample: AtomicU64::new(0),
+            activity_tick: AtomicU64::new(0),
             ticker: OnceLock::new(),
         });
         manager.ticker.get_or_init(|| {
@@ -364,21 +423,25 @@ impl Manager {
         // When memory drops below limit, new connections are accepted again.
         let limit = self.mem_limit_bytes.load(Ordering::Relaxed);
         if limit > 0 {
-            let current = self.mem_usage_cached.load(Ordering::Relaxed);
-            if current > limit {
-                // Memory over limit - reject this new connection.
-                // close_notify signals the connection to close immediately.
+            let cached = self.mem_usage_cached.load(Ordering::Relaxed);
+            if let Some((current, threshold)) =
+                rejected_sample(limit, cached, self.live_admission_limit, || {
+                    self.memory_usage() as u64
+                })
+            {
                 let _ = close_notify.send(());
-                warn!(
-                    "memory pressure: {} bytes > {} limit, rejected new connection \
-                     (existing conns kept alive)",
-                    current, limit
-                );
+                if self.rejected_since_sample.fetch_add(1, Ordering::Relaxed) == 0 {
+                    warn!(
+                        "memory pressure: {current} bytes > {threshold} limit, \
+                         rejected new connection"
+                    );
+                }
                 return;
             }
         }
 
         let mut connections = self.connections.lock().unwrap();
+        info.touch(self);
         connections.insert(info.uuid, (info, Some(close_notify)));
     }
 
@@ -554,6 +617,43 @@ impl Manager {
     }
 
     pub fn memory_usage(&self) -> usize {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            // Use phys_footprint instead of RSS. The OS enforces memory limits
+            // (e.g. the iOS Network Extension 50 MB JetSam budget) based on
+            // phys_footprint (dirty + compressed pages owned by this process).
+            // RSS overstates usage by including shared read-only
+            // framework/dylib mappings that don't count toward the JetSam
+            // limit.
+            use libc::{
+                RUSAGE_INFO_V0, c_int, getpid, rusage_info_t, rusage_info_v0,
+            };
+            use std::mem::MaybeUninit;
+            // libc (since 0.2.191) only declares proc_pid_rusage on macOS,
+            // but libSystem exports it on iOS too.
+            unsafe extern "C" {
+                fn proc_pid_rusage(
+                    pid: c_int,
+                    flavor: c_int,
+                    buffer: *mut rusage_info_t,
+                ) -> c_int;
+            }
+            let mut info = MaybeUninit::<rusage_info_v0>::uninit();
+            // SAFETY: proc_pid_rusage is safe to call with a valid pid and an
+            // appropriately sized output buffer; we check the return value.
+            let ret = unsafe {
+                proc_pid_rusage(
+                    getpid(),
+                    RUSAGE_INFO_V0,
+                    info.as_mut_ptr() as *mut rusage_info_t,
+                )
+            };
+            if ret == 0 {
+                // SAFETY: proc_pid_rusage succeeded (returned 0).
+                return unsafe { info.assume_init() }.ri_phys_footprint as usize;
+            }
+            // fall through to memory_stats() if proc_pid_rusage failed
+        }
         memory_stats().map(|x| x.physical_mem).unwrap_or(0)
     }
 
@@ -603,6 +703,9 @@ impl Manager {
             let Some(manager) = manager.upgrade() else {
                 return;
             };
+            if manager.live_admission_limit.is_some() {
+                manager.activity_tick.fetch_add(1, Ordering::Relaxed);
+            }
             manager.upload_blip.store(
                 manager.upload_temp.swap(0, Ordering::Relaxed),
                 Ordering::Relaxed,
@@ -624,12 +727,10 @@ impl Manager {
     /// Check memory usage and take action if over the limit.
     ///
     /// Strategy (network stays up, just slower):
-    /// - New connections are rejected in `track()` when over limit (soft &
-    ///   hard)
+    /// - Live admission defers rejection until the hard threshold.
     /// - Soft mode: only reject new connections, keep all existing alive
     /// - Hard mode: also close existing connections when severely over limit
-    ///   (2x) to prevent OOM crash. This is last-resort, only triggers at 2x
-    ///   limit.
+    ///   (default 2x) to prevent OOM.
     ///
     /// When memory drops below limit, all restrictions auto-clear.
     ///
@@ -654,11 +755,38 @@ impl Manager {
         // limits >= 4GiB to 0).
         let limit_u64 = limit;
 
+        let rejected = self.rejected_since_sample.swap(0, Ordering::Relaxed);
+        if rejected > 1 {
+            warn!(
+                "memory pressure: rejected {rejected} connections in the last \
+                 sample interval (including first)"
+            );
+        }
+
         // --- Business-layer cache cleanup (both modes, when over 1x limit) ---
         // Free references so jemalloc can reclaim pages.  This is the primary
         // mechanism for RSS reduction: without freeing the objects, no amount
         // of allocator tuning will help.
         if (current as u64) > limit_u64 {
+            if self.live_admission_limit.is_some() {
+                let (tcp, udp) = {
+                    let connections = self
+                        .connections
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let udp = connections
+                        .values()
+                        .filter(|(info, _)| {
+                            info.session_holder.network
+                                == crate::session::Network::Udp
+                        })
+                        .count();
+                    (connections.len() - udp, udp)
+                };
+                warn!(
+                    "memory pressure: {current} bytes, active TCP {tcp}, UDP {udp}"
+                );
+            }
             // 1. Clear closed_flows ring buffer (biggest business-layer cache)
             {
                 let ring =
@@ -715,10 +843,8 @@ impl Manager {
                 // closing connections that are no longer necessary.
                 let current = self.memory_usage();
                 // Fix(2026-08-04): clamp u128 -> usize (32-bit safety).
-                let threshold = ((limit_u64 as u128 * ratio_x100 as u128 / 100)
-                    .min(usize::MAX as u128))
-                    as usize;
-                if current <= threshold {
+                let threshold = hard_threshold(limit_u64, ratio_x100);
+                if current as u64 <= threshold {
                     return;
                 }
 
@@ -735,32 +861,16 @@ impl Manager {
                         return;
                     }
 
-                    // Smart eviction: prioritize closing connections that are
-                    // (a) UDP (cheaper to reconnect — P2P/QUIC retransmit)
-                    // (b) idle (lowest total bytes transferred)
-                    // This avoids killing active TCP streams (SSH, video,
-                    // downloads).
-                    let mut candidates: Vec<(uuid::Uuid, u64, bool)> = connections
+                    // A new or recently used flow can have very few lifetime
+                    // bytes. Rank idle connections first, before protocol and
+                    // byte count.
+                    let tick = self.activity_tick.load(Ordering::Relaxed);
+                    let mut candidates: Vec<_> = connections
                         .iter()
-                        .filter(|(_, (_, close_notify_opt))| {
-                            close_notify_opt.is_some()
-                        })
-                        .map(|(id, (info, _))| {
-                            let bytes = info.upload_total.load(Ordering::Relaxed)
-                                + info.download_total.load(Ordering::Relaxed);
-                            let is_udp = info.session_holder.network
-                                == crate::session::Network::Udp;
-                            (*id, bytes, is_udp)
-                        })
+                        .filter(|(_, (_, close))| close.is_some())
+                        .map(|(id, (info, _))| (*id, info.eviction_key(tick)))
                         .collect();
-                    // Sort: UDP first (evict before TCP), then by ascending
-                    // bytes (idle before active).  Stable
-                    // sort keeps insertion order
-                    // for ties (older connections evicted first).
-                    candidates.sort_by(|a, b| {
-                        // UDP (true) sorts before TCP (false)
-                        b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1))
-                    });
+                    candidates.sort_unstable_by_key(|(_, key)| *key);
 
                     // Close only the bottom 20% (not 50%) to keep network
                     // partially up — gives the system room to recover.
@@ -801,10 +911,10 @@ impl Manager {
 
                 if closed > 0 {
                     warn!(
-                        "memory pressure SEVERE: {} bytes > {}x{} limit, \
-                         smart-evicted {}/{} connections (target {}, UDP+idle \
+                        "memory pressure SEVERE: {} bytes > {} limit, \
+                         smart-evicted {}/{} connections (target {}, idle then UDP \
                          first, hard mode)",
-                        current, ratio_x100, limit_u64, closed, count, to_close
+                        current, threshold, closed, count, to_close
                     );
                 }
             }
@@ -885,6 +995,43 @@ mod tests {
 
         mgr.activate(&resolver, Some(2)).await;
         assert_eq!(mgr.closed_flows_snapshot().len(), 2);
+    }
+
+    #[test]
+    fn idle_heavy_flow_precedes_recent_small_flows() {
+        let idle = TrackerInfo::default();
+        idle.download_total.store(8 << 20, Ordering::Relaxed);
+        let mut recent = TrackerInfo::default();
+        recent.session_holder.network = crate::session::Network::Udp;
+        recent.last_activity.store(9, Ordering::Relaxed);
+        assert!(idle.eviction_key(10) < recent.eviction_key(10));
+        assert!(!idle.eviction_key(5).0);
+        assert!(recent.eviction_key(13).0);
+    }
+
+    #[test]
+    fn admission_recovers_without_waiting_for_the_next_sample() {
+        let limit = 32 << 20;
+        let hard = hard_threshold(limit, 125);
+        assert_eq!(hard, 40 << 20);
+        let stale = 42_649_296;
+        assert_eq!(
+            rejected_sample(limit, stale, Some(hard), || 34_096_824),
+            None
+        );
+        assert_eq!(
+            rejected_sample(limit, 0, Some(hard), || stale),
+            Some((stale, hard))
+        );
+        assert_eq!(
+            rejected_sample(limit, stale, Some(hard), || 0),
+            Some((stale, limit))
+        );
+        assert_eq!(
+            rejected_sample(limit, stale, None, || 1),
+            Some((stale, limit))
+        );
+        assert_eq!(hard_threshold(u64::MAX, 200), u64::MAX);
     }
 
     #[test]

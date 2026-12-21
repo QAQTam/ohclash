@@ -1,6 +1,6 @@
+use crate::log_shim::debug;
 use bytes::Bytes;
 use futures::Stream;
-use log::debug;
 use smoltcp::wire::IpProtocol;
 use std::{
     pin::Pin,

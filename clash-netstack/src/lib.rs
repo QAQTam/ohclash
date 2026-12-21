@@ -1,6 +1,12 @@
+#[cfg(feature = "log")]
 mod debug;
+#[cfg(not(feature = "log"))]
+mod debug {
+    pub(crate) fn trace_ip_packet(_message: &str, _packet: &[u8]) {}
+}
 mod device;
 mod kick;
+mod log_shim;
 mod packet;
 mod ring_buffer;
 mod stack;

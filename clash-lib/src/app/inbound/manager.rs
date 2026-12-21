@@ -416,7 +416,9 @@ impl InboundManager {
             return failures;
         }
         for (opts, entry) in inbound_handlers.iter_mut() {
-            if entry.handle.is_some() {
+            // A finished handle is a listener that failed or exited: start it
+            // again.
+            if entry.handle.as_ref().is_some_and(|h| !h.is_finished()) {
                 continue;
             }
             let cancellation_token = cancellation_token.clone();

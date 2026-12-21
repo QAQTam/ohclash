@@ -311,34 +311,33 @@ pub fn get_outbound_interface() -> Option<OutboundInterface> {
         &["eth", "wlp", "en", "Tailscale"]
     } else if cfg!(target_os = "macos") {
         &["en", "pdp_ip", "Tailscale"]
+    } else if cfg!(target_os = "ios") {
+        &["en", "pdp_ip"] // en = Wi-Fi, pdp_ip = cellular
     } else {
         &["eth", "en", "wlp"]
     };
 
-    all_outbounds.sort_by(|left, right| {
-        match (left.addr_v6, right.addr_v6) {
-            (Some(_), None) => return std::cmp::Ordering::Less,
-            (None, Some(_)) => return std::cmp::Ordering::Greater,
-            (Some(left), Some(right)) => {
-                if left.is_unicast_global() && !right.is_unicast_global() {
-                    return std::cmp::Ordering::Less;
-                } else if !left.is_unicast_global() && right.is_unicast_global() {
-                    return std::cmp::Ordering::Greater;
-                }
-            }
-            _ => {}
-        }
-        let left = priority
+    let name_rank = |iface: &OutboundInterface| {
+        priority
             .iter()
-            .position(|x| left.name.contains(x))
-            .unwrap_or(usize::MAX);
-        let right = priority
-            .iter()
-            .position(|x| right.name.contains(x))
-            .unwrap_or(usize::MAX);
-
-        left.cmp(&right)
-    });
+            .position(|x| iface.name.contains(x))
+            .unwrap_or(usize::MAX)
+    };
+    // Global unicast IPv6 first, then any IPv6, then none.
+    let v6_rank = |iface: &OutboundInterface| match iface.addr_v6 {
+        Some(ip) if ip.is_unicast_global() => 0,
+        Some(_) => 1,
+        None => 2,
+    };
+    if cfg!(target_os = "ios") {
+        // Wi-Fi over cellular whatever the address family, and an interface
+        // that carries IPv4 over an IPv6-only one.
+        all_outbounds.sort_by_key(|iface| {
+            (name_rank(iface), iface.addr_v4.is_none(), v6_rank(iface))
+        });
+    } else {
+        all_outbounds.sort_by_key(|iface| (v6_rank(iface), name_rank(iface)));
+    }
 
     trace!(
         "sorted outbound interfaces: {:?}, took: {}ms",
