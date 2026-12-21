@@ -1,19 +1,4 @@
-//! TUN inbound: moves IP packets between the TUN device and the userspace
-//! netstack, and hands the netstack's TCP connections and UDP packets to the
-//! host handler.
-//!
-//! ```text
-//!            stack_to_tun                    accept_tcp ──► on_tcp
-//!   TUN  ◄──────────────────  netstack  ──►
-//!        ──────────────────►             ──► handle_inbound_datagram
-//!            tun_to_stack
-//! ```
-//!
-//! When any loop ends or the runner is cancelled, the runner drops the other
-//! loops, including the UDP forwarding session, and closes the accepted TCP
-//! streams, which run in separate tasks. When the outbound interface changes,
-//! the netstack is rebuilt over the same device and the TCP streams the old one
-//! accepted are closed as well.
+//! ClashRS TUN lifecycle and configuration reload.
 //!
 //! A disabled runner does nothing. A stopped runner opens and configures the
 //! device before spawning forwarding. Stop signals and joins the task, then
@@ -21,49 +6,23 @@
 //! Forwarding owns named devices. On Unix the runner retains an external fd
 //! across stops and shares the device if the next profile names the same fd.
 
-use std::{
-    sync::Arc,
-    task::{Context, Poll},
-};
+#[cfg(any(unix, test))]
+use std::sync::Arc;
 
-use bytes::Bytes;
-use futures::{Sink, SinkExt, Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 #[cfg(windows)]
 use oxi_tun::{Opened, Policy};
 
 use super::network_watch::{NetworkWatch, NetworkWatcher};
 use crate::Error;
-use oxi_tun::{TunOptions, open_device};
+use oxi_tun::{HandlerFactory, TunOptions, open_device};
 
-pub(crate) enum TcpAction<F, L> {
-    Forward(F),
-    Local(L),
-    Drop,
-}
-
-pub(crate) trait TunHandler: Clone + Send + Sync + 'static {
-    fn on_tcp(
-        self,
-        stream: watfaq_netstack::TcpStream,
-    ) -> TcpAction<
-        impl Future<Output = ()> + Send + 'static,
-        impl Future<Output = ()> + Send + 'static,
-    >;
-    fn run_udp(
-        self,
-        socket: watfaq_netstack::UdpSocket,
-    ) -> impl Future<Output = ()> + Send + 'static;
-}
-
-pub(crate) trait TunHost: Clone + Send + Sync + 'static {
+pub(crate) trait TunHost: HandlerFactory + Clone {
     type Registration: Send + 'static;
-    type Handler: TunHandler;
     fn register(&self, index: u32) -> Self::Registration;
     fn bindings(&self) -> NetworkWatch;
-    fn handler(&self) -> impl Future<Output = Self::Handler> + Send;
 }
 
 struct ForwardingTask<G> {
@@ -72,7 +31,7 @@ struct ForwardingTask<G> {
     created: bool,
     /// Kept until its routes are gone.
     receiving: Option<G>,
-    task: tokio::task::JoinHandle<Result<(), Error>>,
+    task: tokio::task::JoinHandle<Result<(), oxi_tun::Error>>,
 }
 
 enum TunState<G> {
@@ -262,7 +221,8 @@ impl<H: TunHost> Tun<H> {
         }
         let cancel = CancellationToken::new();
         let network = NetworkWatcher::start(self.host.bindings());
-        let runner = run(opened.device, self.host.clone(), network, cancel.clone());
+        let runner =
+            oxi_tun::run(opened.device, self.host.clone(), network, cancel.clone());
         #[cfg(windows)]
         let runner = async move {
             // This task owns the dynamic WFP session. Windows removes the
@@ -382,61 +342,6 @@ impl SuspendedTun<'_> {
     }
 }
 
-async fn run<H: TunHost>(
-    device: Arc<oxi_tun::AsyncDevice>,
-    host: H,
-    mut network: NetworkWatcher,
-    cancellation_token: CancellationToken,
-) -> Result<(), Error> {
-    #[cfg(windows)]
-    let closing_device = device.clone();
-
-    // The stack is rebuilt over the same device when the outbound interface
-    // changes, so sessions started afterwards bind to the new one. TCP
-    // sessions accepted by the old stack end with it.
-    let res = loop {
-        let handler = host.handler().await;
-        let generation = CancellationToken::new();
-        let _close_streams = generation.clone().drop_guard();
-        let (stack, tcp_listener, udp_socket) = watfaq_netstack::NetStack::new();
-        let framed = oxi_tun::async_framed::DeviceFramed::new(
-            device.clone(),
-            oxi_tun::async_framed::BytesCodec::new(),
-        );
-        let (tun_sink, tun_stream) = StreamExt::split::<Bytes>(framed);
-        let (stack_sink, stack_stream) = stack.split();
-
-        let res = tokio::select! {
-            e = stack_to_tun(stack_stream, tun_sink) => Some(Err(e)),
-            e = tun_to_stack(tun_stream, stack_sink) => Some(Err(e)),
-            e = accept_tcp(tcp_listener, handler.clone(), &generation) => Some(Err(e)),
-            () = handler.run_udp(udp_socket) => Some(Err(stopped("UDP handler"))),
-            () = network.rebound() => None,
-            () = cancellation_token.cancelled() => {
-                info!("tun stop signal received");
-                Some(Ok(()))
-            }
-        };
-        match res {
-            Some(res) => break res,
-            None => {
-                info!("restarting the TUN stack for the new outbound interface");
-            }
-        }
-    };
-
-    #[cfg(windows)]
-    if let Err(e) = oxi_tun::close_device(&closing_device).await {
-        error!("failed to close TUN device: {e}");
-    }
-
-    match &res {
-        Ok(()) => info!("tun runner exited"),
-        Err(e) => error!("tun runner error: {}", e),
-    }
-    res
-}
-
 fn log_init_error(e: &Error) {
     match e {
         Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => error!(
@@ -447,175 +352,6 @@ fn log_init_error(e: &Error) {
         Error::Io(e) => error!("tun initialization I/O error: {}", e),
         e => error!("tun initialization error: {}", e),
     }
-}
-
-fn stopped(what: &str) -> Error {
-    Error::Operation(format!("tun stopped unexpectedly: {what} ended"))
-}
-
-/// netstack -> TUN. Runs until the stack or the device fails.
-///
-/// Packets already queued are written as one batch: each is handed to the
-/// sink once it is ready, then the batch is flushed once. With TUN offload
-/// (Linux) the flush coalesces segments of the same flow into one write, so
-/// the receiving app is woken once per batch instead of once per packet;
-/// otherwise it is the same packets written back to back.
-async fn stack_to_tun(
-    from_stack: impl Stream<Item = std::io::Result<watfaq_netstack::Packet>> + Unpin,
-    mut to_tun: impl Sink<Bytes, Error = std::io::Error> + Unpin,
-) -> Error {
-    /// Matches tun-rs's offload batch size, so a batch never forces a flush
-    /// part-way through.
-    const BATCH: usize = 128;
-
-    let mut batches = from_stack.ready_chunks(BATCH);
-    while let Some(batch) = batches.next().await {
-        let mut stack_err = None;
-        let mut res = Ok(());
-        for pkt in batch {
-            let pkt = match pkt {
-                Ok(pkt) => pkt.into_bytes(),
-                Err(e) => {
-                    stack_err = Some(e);
-                    break;
-                }
-            };
-            // Nothing to write; with offload an empty packet would make the
-            // coalescing step fail the whole flush.
-            if pkt.is_empty() {
-                continue;
-            }
-            // Take the packet only once the sink is ready, so a backpressure
-            // error while it drains an earlier packet never costs this one.
-            res = retry_on_backpressure(&mut to_tun, |s, cx| s.poll_ready_unpin(cx))
-                .await
-                .and_then(|()| to_tun.start_send_unpin(pkt));
-            if res.is_err() {
-                break;
-            }
-        }
-        // Flush even after a stack error, so the packets already taken are
-        // written; keep going past backpressure so none is left parked in
-        // the sink waiting for the next batch.
-        if res.is_ok() {
-            res = retry_on_backpressure(&mut to_tun, |s, cx| s.poll_flush_unpin(cx))
-                .await;
-        }
-        if let Err(e) = res {
-            error!("failed to send pkt to tun: {}", e);
-            break;
-        }
-        if let Some(e) = stack_err {
-            error!("tun stack error: {}", e);
-            break;
-        }
-    }
-    stopped("netstack -> tun")
-}
-
-/// TUN -> netstack. Runs until the device or the stack fails.
-async fn tun_to_stack(
-    mut from_tun: impl Stream<Item = std::io::Result<bytes::BytesMut>> + Unpin,
-    mut to_stack: impl Sink<watfaq_netstack::Packet, Error = std::io::Error> + Unpin,
-) -> Error {
-    /// With offload a single read can fail on its own (a malformed or
-    /// oversized packet tun-rs cannot split); the next read starts clean, so
-    /// skip it. Only a run of failures means the device itself is gone.
-    const MAX_CONSECUTIVE_READ_ERRORS: u32 = 64;
-
-    let mut read_errors = 0;
-    while let Some(pkt) = from_tun.next().await {
-        let pkt = match pkt {
-            Ok(pkt) => {
-                read_errors = 0;
-                pkt
-            }
-            Err(e) => {
-                read_errors += 1;
-                if read_errors >= MAX_CONSECUTIVE_READ_ERRORS {
-                    error!("tun stream error: {}", e);
-                    break;
-                }
-                warn!("tun read failed, skipping packet: {}", e);
-                continue;
-            }
-        };
-        if let Err(e) = to_stack.send(watfaq_netstack::Packet::new(pkt)).await {
-            error!("failed to send pkt to stack: {}", e);
-            break;
-        }
-    }
-    stopped("tun -> netstack")
-}
-
-/// Poll local sessions while accepting and scheduling forwarded streams.
-async fn accept_tcp(
-    mut listener: watfaq_netstack::TcpListener,
-    handler: impl TunHandler,
-    generation: &CancellationToken,
-) -> Error {
-    let mut local_sessions = futures::stream::FuturesUnordered::new();
-    loop {
-        let stream = tokio::select! {
-            next = listener.next() => match next {
-                Some(stream) => stream,
-                None => return stopped("TCP listener"),
-            },
-            _ = local_sessions.next(), if !local_sessions.is_empty() => continue,
-        };
-        debug!(
-            "new tun TCP connection: {} -> {}",
-            stream.local_addr(),
-            stream.remote_addr()
-        );
-        let session = match handler.clone().on_tcp(stream) {
-            TcpAction::Drop => continue,
-            TcpAction::Local(local) => {
-                local_sessions.push(local);
-                continue;
-            }
-            TcpAction::Forward(session) => session,
-        };
-        let generation = generation.clone();
-        tokio::spawn(async move {
-            // The stack that accepted the stream is gone once its generation
-            // ends, so the stream could never make progress again.
-            tokio::select! {
-                () = session => {}
-                () = generation.cancelled() => {}
-            }
-        });
-    }
-}
-
-/// Drive a sink operation (readiness or flush) past TUN backpressure.
-///
-/// Only the Windows drivers (Wintun, TAP) report it: a write that found the
-/// send buffer full for too long returns TimedOut after the device gave up on
-/// (dropped) that packet and moved on, so every retry makes progress and the
-/// loop ends once the buffered packets are drained. On Unix the async fd turns
-/// a full buffer into `Pending` and this is a plain poll.
-async fn retry_on_backpressure<S>(
-    sink: &mut S,
-    mut op: impl FnMut(&mut S, &mut Context<'_>) -> Poll<std::io::Result<()>>,
-) -> std::io::Result<()> {
-    loop {
-        match std::future::poll_fn(|cx| op(&mut *sink, cx)).await {
-            Err(e) if is_tun_backpressure(&e) => {
-                warn!("tun send buffer full, dropping packet: {}", e);
-            }
-            res => return res,
-        }
-    }
-}
-
-/// TimedOut/WouldBlock from a TUN write mean the driver's send buffer stayed
-/// full: the packet was dropped, the device is fine.
-fn is_tun_backpressure(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-    )
 }
 
 #[cfg(test)]

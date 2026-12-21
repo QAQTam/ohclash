@@ -14,7 +14,7 @@ use std::sync::Arc;
 use tracing::{debug, trace, warn};
 
 pub(crate) async fn handle_inbound_datagram(
-    socket: watfaq_netstack::UdpSocket,
+    socket: oxi_tun::UdpSocket,
     dispatcher: Arc<Dispatcher>,
     resolver: ThreadSafeDNSResolver,
     interface: Option<OutboundInterface>,
@@ -60,7 +60,7 @@ pub(crate) async fn handle_inbound_datagram(
     // tun -> dispatcher
     let from_tun = async move {
         let mut dns = DnsHijacker::new(resolver);
-        while let Some(watfaq_netstack::UdpPacket {
+        while let Some(oxi_tun::UdpPacket {
             data,
             local_addr,
             remote_addr,
@@ -122,7 +122,7 @@ mod tests {
             crate::create_components(cwd.path().into(), "cache.db", config, None)
                 .await
                 .unwrap();
-        let (_stack, _tcp, udp) = watfaq_netstack::NetStack::new();
+        let (_stack, _tcp, udp) = oxi_tun::NetStack::new();
         let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
         let worker = Arc::downgrade(&resolver);
         let mut handler = Box::pin(handle_inbound_datagram(

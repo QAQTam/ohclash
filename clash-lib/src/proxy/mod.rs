@@ -144,7 +144,7 @@ impl ProxyStream for AnyStream {
 /// Streams with a transform/mux above the socket: inherit `None`.
 impl ProxyStream for tokio::io::DuplexStream {}
 #[cfg(feature = "tun")]
-impl ProxyStream for watfaq_netstack::TcpStream {}
+impl ProxyStream for oxi_tun::TcpStream {}
 impl<R, W> ProxyStream for tokio::io::Join<R, W>
 where
     R: AsyncRead + Send + Sync + Unpin,

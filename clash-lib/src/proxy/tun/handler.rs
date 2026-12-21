@@ -2,7 +2,7 @@ use super::{
     datagram::handle_inbound_datagram,
     dns,
     network_watch::NetworkWatch,
-    runner::{TcpAction, TunHandler, TunHost, TunRunner},
+    runner::{TunHost, TunRunner},
     stream::handle_inbound_stream,
 };
 use crate::{
@@ -18,10 +18,10 @@ use crate::{
     config::config::{TunConfig, TunDnsHijack},
     session::Network,
 };
+use oxi_tun::{HandlerFactory, TcpAction, TcpStream, TunHandler, UdpSocket};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tracing::debug;
-use watfaq_netstack::{TcpStream, UdpSocket};
 
 #[derive(Clone)]
 pub(crate) struct ClashHost {
@@ -54,7 +54,6 @@ impl TunRunner {
 }
 
 impl TunHost for ClashHost {
-    type Handler = Arc<Generation>;
     type Registration = ReceivingTun;
 
     fn register(&self, index: u32) -> ReceivingTun {
@@ -69,20 +68,31 @@ impl TunHost for ClashHost {
             self.resolver.clone(),
         )
     }
+}
 
-    async fn handler(&self) -> Arc<Generation> {
-        Arc::new(Generation {
-            dispatcher: self.dispatcher.clone(),
-            interface: self.interface.read().await.clone(),
-            resolver: self.resolver.clone(),
-            mark: self.mark,
-            hijack: self.hijack.clone(),
-            tcp_dns: Arc::new(Semaphore::new(dns::MAX_TCP_SESSIONS)),
-        })
+impl HandlerFactory for ClashHost {
+    type Handler = Generation;
+
+    async fn handler(&self) -> Generation {
+        Generation {
+            state: Arc::new(GenerationState {
+                dispatcher: self.dispatcher.clone(),
+                interface: self.interface.read().await.clone(),
+                resolver: self.resolver.clone(),
+                mark: self.mark,
+                hijack: self.hijack.clone(),
+                tcp_dns: Arc::new(Semaphore::new(dns::MAX_TCP_SESSIONS)),
+            }),
+        }
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Generation {
+    state: Arc<GenerationState>,
+}
+
+struct GenerationState {
     dispatcher: Arc<Dispatcher>,
     interface: Option<OutboundInterface>,
     resolver: ThreadSafeDNSResolver,
@@ -91,7 +101,7 @@ pub(crate) struct Generation {
     tcp_dns: Arc<Semaphore>,
 }
 
-impl TunHandler for Arc<Generation> {
+impl TunHandler for Generation {
     fn on_tcp(
         self,
         stream: TcpStream,
@@ -99,33 +109,37 @@ impl TunHandler for Arc<Generation> {
         impl Future<Output = ()> + Send + 'static,
         impl Future<Output = ()> + Send + 'static,
     > {
-        if self.hijack.matches(stream.remote_addr(), Network::Tcp) {
-            let Ok(permit) = self.tcp_dns.clone().try_acquire_owned() else {
+        if self
+            .state
+            .hijack
+            .matches(stream.remote_addr(), Network::Tcp)
+        {
+            let Ok(permit) = self.state.tcp_dns.clone().try_acquire_owned() else {
                 return TcpAction::Drop;
             };
             return TcpAction::Local(async move {
                 let _permit = permit;
-                if let Err(e) = dns::serve_tcp(stream, &self.resolver).await {
+                if let Err(e) = dns::serve_tcp(stream, &self.state.resolver).await {
                     debug!("TUN TCP DNS session ended: {e}");
                 }
             });
         }
         TcpAction::Forward(handle_inbound_stream(
             stream,
-            self.dispatcher.clone(),
-            self.interface.clone(),
-            self.mark,
+            self.state.dispatcher.clone(),
+            self.state.interface.clone(),
+            self.state.mark,
         ))
     }
 
     async fn run_udp(self, socket: UdpSocket) {
         handle_inbound_datagram(
             socket,
-            self.dispatcher.clone(),
-            self.resolver.clone(),
-            self.interface.clone(),
-            self.mark,
-            self.hijack.clone(),
+            self.state.dispatcher.clone(),
+            self.state.resolver.clone(),
+            self.state.interface.clone(),
+            self.state.mark,
+            self.state.hijack.clone(),
         )
         .await;
     }

@@ -1,6 +1,7 @@
-//! TUN devices and platform routing policies.
+//! TUN devices, platform routing policies and packet forwarding.
 
 mod device;
+mod forward;
 mod options;
 mod routes;
 #[cfg(windows)]
@@ -8,9 +9,8 @@ mod strict_route;
 
 pub use device::{Opened, open_device, validate_device_id};
 #[cfg(windows)]
-pub use device::{
-    clear_pending_removal, close_device, mark_pending_removal, wait_until_removed,
-};
+pub use device::{clear_pending_removal, mark_pending_removal, wait_until_removed};
+pub use forward::{HandlerFactory, NetworkChanges, TcpAction, TunHandler, run};
 #[cfg(windows)]
 pub use options::AdapterDns;
 #[cfg(any(windows, target_os = "linux"))]
@@ -23,9 +23,10 @@ pub use routes::maybe_routes_clean_up;
 pub use routes::windows::dns_server_v4;
 #[cfg(windows)]
 pub use strict_route::Policy;
+pub use tun_rs::AsyncDevice;
 #[cfg(target_os = "linux")]
 pub use tun_rs::DeviceBuilder;
-pub use tun_rs::{AsyncDevice, async_framed};
+pub use watfaq_netstack::{NetStack, Packet, TcpStream, UdpPacket, UdpSocket};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

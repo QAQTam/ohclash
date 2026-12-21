@@ -1506,7 +1506,6 @@ dependencies = [
  "wasmtime",
  "wasmtime-wasi",
  "watfaq-dns",
- "watfaq-netstack",
  "webpki-roots 1.0.12",
  "wind-base",
  "wind-core",
@@ -6233,6 +6232,9 @@ name = "oxi-tun"
 version = "0.13.0"
 dependencies = [
  "anyhow",
+ "bytes",
+ "etherparse 0.21.1",
+ "futures",
  "ipnet",
  "libc",
  "netlink-packet-core",
@@ -6243,10 +6245,12 @@ dependencies = [
  "scopeguard",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
  "tun-rs",
  "url",
  "uuid",
+ "watfaq-netstack",
  "windows 0.62.2",
 ]
 

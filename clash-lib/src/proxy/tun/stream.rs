@@ -9,8 +9,7 @@ use crate::{
 };
 
 pub(crate) async fn handle_inbound_stream(
-    stream: watfaq_netstack::TcpStream,
-
+    stream: oxi_tun::TcpStream,
     dispatcher: Arc<Dispatcher>,
     interface: Option<OutboundInterface>,
     so_mark: Option<SocketMark>,

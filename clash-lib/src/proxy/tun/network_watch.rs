@@ -274,9 +274,10 @@ impl NetworkWatcher {
             }
         }
     }
+}
 
-    /// Completes once the outbound interface was replaced.
-    pub(crate) async fn rebound(&mut self) {
+impl oxi_tun::NetworkChanges for NetworkWatcher {
+    async fn rebound(&mut self) {
         match &mut self.watching {
             Some((source, watch)) => {
                 watch.follow(source, sys::EventSource::open).await
