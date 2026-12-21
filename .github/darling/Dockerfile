@@ -15,10 +15,10 @@ ARG ZIG_SHA256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
 ARG ZIGBUILD_VERSION=0.24.1
 ARG ZIGBUILD_SHA256=f09b180a517af0e4dd4bffc921bb88e5ab705452a9dd948c61e489b3020c68c2
 # Releases crash under our tests; nightlies since December 2026 do not.
-ARG DARLING_DATE=20261212
-ARG DARLING_COMMIT=6776afab16
-ARG DARLING_HOST_SHA256=6c74d5f2818f2c1f046117c98468a7b5edf27144aeee0f0800d9d5f1b0f38f4b
-ARG DARLING_MACHO_SHA256=f7c43677605cc5bbe2bc410e863519ebd357902243b2cd05c1e55fbf5cca3c47
+ARG DARLING_DATE=20261221
+ARG DARLING_COMMIT=a187a99405
+ARG DARLING_HOST_SHA256=fabf08eabea6bb88a5efe7179ea322e659030bcc7e36de1ff3158b7d795a185e
+ARG DARLING_MACHO_SHA256=161a0e9abbff85db2687f0ff735be29be033ccfc26876ee3e87f875be1cbc1b3
 RUN set -eu; \
     curl -fsSL --retry 5 "https://github.com/mozilla/sccache/releases/download/v$SCCACHE_VERSION/sccache-v$SCCACHE_VERSION-x86_64-unknown-linux-musl.tar.gz" \
       | tar xz -C /usr/local/bin --strip-components=1 --wildcards '*/sccache'; \
