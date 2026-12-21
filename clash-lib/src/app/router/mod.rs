@@ -271,6 +271,7 @@ impl Router {
                         Some(cwd.clone()),
                         http.header,
                         resolver.clone(),
+                        None,
                     );
                     RuleProviderOptions {
                         format: http.format.unwrap_or_default(),

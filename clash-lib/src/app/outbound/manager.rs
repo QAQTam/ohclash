@@ -33,7 +33,7 @@ use anyhow::Result;
 use erased_serde::Serialize;
 use hyper::Uri;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Weak},
     time::Duration,
@@ -141,7 +141,8 @@ impl OutboundManager {
         }
 
         debug!("initializing proxy providers");
-        m.load_proxy_providers(cwd, proxy_providers, dns_resolver, plugins)
+        let after_groups = m
+            .load_proxy_providers(cwd, proxy_providers, dns_resolver, plugins)
             .await?;
 
         debug!("initializing handlers");
@@ -153,8 +154,6 @@ impl OutboundManager {
             cache_store,
         )
         .await?;
-
-        m.check_dialers(&handlers).await?;
 
         // Replace the shared registry with the freshly assembled handler map.
         // Using `clone()` + `*reg = ...` ensures stale entries from previous
@@ -169,6 +168,9 @@ impl OutboundManager {
                 })
                 .collect();
         }
+        initialize_providers(after_groups).await;
+        // After every provider has loaded, as dialers may be provider proxies.
+        m.check_dialers(&handlers).await?;
 
         Ok(m)
     }
@@ -621,10 +623,11 @@ impl OutboundManager {
         proxy_providers: HashMap<String, OutboundProxyProviderDef>,
         resolver: ThreadSafeDNSResolver,
         plugins: Plugins,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<ArcProxyProvider>, Error> {
         let proxy_health = &self.proxy_health;
         let provider_registry = &mut self.proxy_providers;
         let registry = self.registry.clone();
+        let outbounds = self.registry.clone();
         // Shared by every provider closure below; cloning a `PathBuf` per
         // provider is cheap and keeps Tailscale `state-dir` resolution
         // consistent with plain outbounds.
@@ -650,10 +653,18 @@ impl OutboundManager {
                 })
             };
 
+        // Downloaded through a group, so loaded once the groups are.
+        let mut after_groups = HashSet::new();
         for (name, provider) in proxy_providers.into_iter() {
             let (vehicle, interval_secs, health_check) = match provider {
                 OutboundProxyProviderDef::Http(mut http) => {
                     let header = std::mem::take(&mut http.header);
+                    let proxy = http.proxy.take().filter(|p| p != PROXY_DIRECT);
+                    if let Some(proxy) = &proxy
+                        && !outbounds.read().await.contains_key(proxy)
+                    {
+                        after_groups.insert(name.clone());
+                    }
                     let vehicle = http_vehicle::Vehicle::new(
                         http.url.parse::<Uri>().map_err(|e| {
                             Error::InvalidConfig(format!(
@@ -667,6 +678,7 @@ impl OutboundManager {
                         resolver
                             .provider_resolver()
                             .unwrap_or_else(|| resolver.clone()),
+                        proxy.map(|p| (p, outbounds.clone())),
                     );
                     (
                         Arc::new(vehicle) as ThreadSafeProviderVehicle,
@@ -711,19 +723,48 @@ impl OutboundManager {
             provider_registry.insert(name, provider);
         }
 
-        for p in provider_registry.values() {
-            let name = p.name();
-            info!("initializing provider {}", name);
-            match p.initialize().await {
-                Ok(()) => info!("initialized provider {}", name),
-                // Kept without proxies: it retries in the background.
-                Err(err) => {
-                    error!("failed to initialize proxy provider {}: {}", name, err)
-                }
+        let (later, now) = provider_registry
+            .values()
+            .cloned()
+            .partition(|p| after_groups.contains(p.name()));
+        initialize_providers(now).await;
+        Ok(later)
+    }
+}
+
+async fn initialize_providers(providers: Vec<ArcProxyProvider>) {
+    let mut failed = vec![];
+    let mut loaded = false;
+    for p in providers {
+        let name = p.name();
+        info!("initializing provider {}", name);
+        match p.initialize().await {
+            Ok(()) => {
+                info!("initialized provider {}", name);
+                loaded = !failed.is_empty();
+            }
+            // Kept without proxies: it retries in the background.
+            Err(err) => {
+                error!("failed to initialize proxy provider {}: {}", name, err);
+                failed.push(p);
             }
         }
-
-        Ok(())
+    }
+    // A provider may download through one that loaded after it, so retry
+    // while a pass loads something.
+    while loaded && !failed.is_empty() {
+        loaded = false;
+        let mut still_failed = vec![];
+        for p in failed {
+            match p.update().await {
+                Ok(()) => {
+                    info!("initialized provider {} on retry", p.name());
+                    loaded = true;
+                }
+                Err(_) => still_failed.push(p),
+            }
+        }
+        failed = still_failed;
     }
 }
 
@@ -1272,6 +1313,29 @@ mod tests {
 
         let not_found = mgr.get_outbound("non-existent-node").await;
         assert!(not_found.is_none());
+    }
+
+    #[tokio::test]
+    async fn deferred_providers_retry_after_a_later_one_loads() {
+        let provider = |name: &str, initialized: bool, updates: usize| {
+            let mut p = MockDummyProxyProvider::new();
+            p.expect_name().return_const(name.to_owned());
+            p.expect_initialize().times(1).returning(move || {
+                if initialized {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("no proxy found"))
+                }
+            });
+            p.expect_update().times(updates).returning(|| Ok(()));
+            Arc::new(p) as ArcProxyProvider
+        };
+        // `a` downloads through `b`, which loads after it.
+        initialize_providers(vec![provider("a", false, 1), provider("b", true, 0)])
+            .await;
+        // Nothing loaded after `c` failed, so it is not retried.
+        initialize_providers(vec![provider("d", true, 0), provider("c", false, 0)])
+            .await;
     }
 
     #[tokio::test]

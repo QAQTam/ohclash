@@ -1009,6 +1009,9 @@ pub struct OutboundHttpProvider {
     /// `User-Agent` set here replaces the default `clash-rs/<version>`.
     #[serde(default, skip_serializing_if = "HttpHeaders::is_empty")]
     pub header: HttpHeaders,
+    /// The proxy or group that `url` is downloaded through. DIRECT if unset.
+    /// It must not depend on this provider.
+    pub proxy: Option<String>,
 }
 
 impl OutboundHttpProvider {

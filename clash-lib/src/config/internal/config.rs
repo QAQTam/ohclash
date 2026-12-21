@@ -116,7 +116,81 @@ impl Config {
             }
         }
         self.validate_dns_proxies()?;
+        self.validate_provider_proxies()?;
         Ok(self)
+    }
+
+    /// A provider can't be downloaded through a proxy that needs it.
+    fn validate_provider_proxies(&self) -> Result<(), Error> {
+        for (name, provider) in &self.proxy_providers {
+            let OutboundProxyProviderDef::Http(http) = provider else {
+                continue;
+            };
+            let Some(proxy) = http.proxy.as_deref() else {
+                continue;
+            };
+            if proxy == super::proxy::PROXY_DIRECT {
+                continue;
+            }
+            if proxy != super::proxy::PROXY_GLOBAL
+                && !self.proxies.contains_key(proxy)
+                && !self.proxy_groups.contains_key(proxy)
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "proxy `{proxy}` of proxy provider `{name}` was not found"
+                )));
+            }
+            if self.needs(proxy, name) {
+                return Err(Error::InvalidConfig(format!(
+                    "proxy provider `{name}` can't be downloaded through \
+                     `{proxy}`, which uses it"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `outbound` uses `provider`, through groups, `dialer-proxy` or
+    /// the proxies other providers download through.
+    fn needs(&self, outbound: &str, provider: &str) -> bool {
+        let mut seen = HashSet::new();
+        let mut pending = vec![outbound.to_owned()];
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            // GLOBAL lists every provider.
+            if name == super::proxy::PROXY_GLOBAL {
+                return true;
+            }
+            match self
+                .proxy_groups
+                .get(&name)
+                .or_else(|| self.proxies.get(&name))
+            {
+                Some(OutboundProxy::ProxyGroup(g)) => {
+                    let used = g.use_provider().into_iter().flatten();
+                    for p in used {
+                        if p == provider {
+                            return true;
+                        }
+                        // A group can be used as a provider of its proxies.
+                        pending.push(p.clone());
+                        if let Some(OutboundProxyProviderDef::Http(http)) =
+                            self.proxy_providers.get(p)
+                        {
+                            pending.extend(http.proxy.clone());
+                        }
+                    }
+                    pending.extend(g.proxies().into_iter().flatten().cloned());
+                }
+                Some(OutboundProxy::ProxyServer(p)) => {
+                    pending.extend(super::facts::connect_via(p));
+                }
+                None => {}
+            }
+        }
+        false
     }
 
     fn validate_dns_proxies(&self) -> Result<(), Error> {
@@ -459,6 +533,59 @@ mod tests {
             InboundOpts::Mixed { common_opts, .. } => common_opts.port == 9091,
             _ => false,
         }));
+    }
+
+    #[test]
+    fn provider_proxy_must_not_need_the_provider() -> anyhow::Result<()> {
+        let convert_with = |proxy: &str| -> anyhow::Result<_> {
+            let cfg = format!(
+                r#"
+        proxies:
+          - {{ name: plain, type: socks5, server: 127.0.0.1, port: 1080 }}
+          - {{ name: chained, type: socks5, server: 127.0.0.1, port: 1081, dialer-proxy: via-sub }}
+          - {{ name: via-global, type: socks5, server: 127.0.0.1, port: 1082, dialer-proxy: GLOBAL }}
+        proxy-providers:
+          sub:
+            type: http
+            url: https://example.com/sub
+            proxy: {proxy}
+          other:
+            type: http
+            url: https://example.com/other
+          third:
+            type: http
+            url: https://example.com/third
+            proxy: via-sub
+        proxy-groups:
+          - {{ name: via-sub, type: select, use: [sub] }}
+          - {{ name: outer, type: select, proxies: [via-sub] }}
+          - {{ name: unrelated, type: select, use: [other] }}
+          - {{ name: via-third, type: select, use: [third] }}
+          - {{ name: via-group, type: select, use: [outer] }}
+        "#
+            );
+            Ok(convert(cfg.parse::<def::Config>()?))
+        };
+        for ok in ["DIRECT", "plain", "unrelated"] {
+            assert!(convert_with(ok)?.is_ok(), "{ok}");
+        }
+        for (bad, reason) in [
+            ("via-sub", "which uses it"),
+            ("outer", "which uses it"),
+            ("chained", "which uses it"),
+            ("via-global", "which uses it"),
+            ("via-third", "which uses it"),
+            ("via-group", "which uses it"),
+            ("GLOBAL", "which uses it"),
+            ("missing", "was not found"),
+        ] {
+            let msg = convert_with(bad)?
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(msg.contains(reason), "{bad}: {msg}");
+        }
+        Ok(())
     }
 
     #[test]

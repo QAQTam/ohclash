@@ -8,7 +8,7 @@ use crate::{
         http::DEFAULT_USER_AGENT, tls::GLOBAL_ROOT_STORE,
     },
     config::internal::proxy::PROXY_DIRECT,
-    proxy::{AnyStream, direct, utils::OutboundHandlerRegistry},
+    proxy::{AnyOutboundHandler, AnyStream, direct, utils::OutboundHandlerRegistry},
     session::{Session, SocksAddr},
 };
 use anyhow::Context as _;
@@ -17,7 +17,14 @@ use futures::{Stream, StreamExt};
 use http::{HeaderMap, HeaderValue, header};
 use http_body_util::{BodyDataStream, Empty};
 use hyper_util::rt::TokioIo;
-use std::{io, path::Path, pin::pin, sync::Arc};
+use std::{
+    collections::HashMap,
+    io,
+    path::Path,
+    pin::pin,
+    sync::{Arc, Weak},
+};
+use tokio::sync::RwLock;
 use tracing::{debug, trace, warn};
 
 const MAX_REDIRECTS: usize = 10;
@@ -29,7 +36,8 @@ struct ClashHTTPClientExt {
 
 #[derive(Clone)]
 enum HttpRouting {
-    Bootstrap(Option<OutboundHandlerRegistry>),
+    /// Weak: provider vehicles hold the client, and the registry holds them.
+    Bootstrap(Option<Weak<RwLock<HashMap<String, AnyOutboundHandler>>>>),
     GeoData {
         outbounds: ThreadSafeOutboundManager,
         dispatcher: Option<Arc<Dispatcher>>,
@@ -61,7 +69,9 @@ impl HttpClient {
 
         Ok(HttpClient {
             dns_resolver,
-            routing: HttpRouting::Bootstrap(bootstrap_outbounds),
+            routing: HttpRouting::Bootstrap(
+                bootstrap_outbounds.as_ref().map(Arc::downgrade),
+            ),
             tls_config: Arc::new(tls_config),
             timeout: timeout.unwrap_or(tokio::time::Duration::from_secs(10)),
         })
@@ -104,16 +114,23 @@ impl HttpClient {
                     )
                 })?
             }
-            HttpRouting::Bootstrap(registry) => {
-                let handler = match (registry, outbound_name) {
-                    (Some(registry), Some(name)) => {
-                        registry.read().await.get(name).cloned()
-                    }
-                    _ => None,
-                };
-                handler
-                    .unwrap_or_else(|| Arc::new(direct::Handler::new(PROXY_DIRECT)))
-            }
+            HttpRouting::Bootstrap(registry) => match (registry, outbound_name) {
+                (_, None) | (_, Some(PROXY_DIRECT)) => {
+                    Arc::new(direct::Handler::new(PROXY_DIRECT))
+                }
+                (registry, Some(name)) => {
+                    let found = match registry.as_ref().and_then(Weak::upgrade) {
+                        Some(registry) => registry.read().await.get(name).cloned(),
+                        None => None,
+                    };
+                    found.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("outbound '{name}' not found"),
+                        )
+                    })?
+                }
+            },
         };
         trace!(outbound = %outbound.name(), "using outbound");
         outbound
@@ -232,13 +249,24 @@ impl HttpClient {
     pub async fn get(
         &self,
         url: &str,
+        headers: HeaderMap,
+    ) -> anyhow::Result<impl Stream<Item = io::Result<Bytes>> + use<>> {
+        self.get_via(url, headers, fragment_param(url, "_clash_outbound"))
+            .await
+    }
+
+    /// [`Self::get`] through `outbound`, DIRECT if `None`.
+    pub async fn get_via(
+        &self,
+        url: &str,
         mut headers: HeaderMap,
+        outbound: Option<&str>,
     ) -> anyhow::Result<impl Stream<Item = io::Result<Bytes>> + use<>> {
         headers
             .entry(header::USER_AGENT)
             .or_insert(HeaderValue::from_static(DEFAULT_USER_AGENT));
         let ext = ClashHTTPClientExt {
-            outbound: fragment_param(url, "_clash_outbound").map(str::to_owned),
+            outbound: outbound.map(str::to_owned),
         };
         let mut url = url::Url::parse(url)?;
         let mut redirects = 0;

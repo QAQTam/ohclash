@@ -2,6 +2,7 @@ use super::{ProviderVehicle, ProviderVehicleType};
 use crate::{
     app::{dns::ThreadSafeDNSResolver, http_client::HttpClient},
     common::http::HttpHeaders,
+    proxy::utils::OutboundHandlerRegistry,
 };
 
 use async_trait::async_trait;
@@ -18,6 +19,7 @@ pub struct Vehicle {
     pub path: PathBuf,
     headers: HttpHeaders,
     http_client: HttpClient,
+    proxy: Option<String>,
 }
 
 impl Vehicle {
@@ -27,9 +29,10 @@ impl Vehicle {
         cwd: Option<P>,
         headers: HttpHeaders,
         dns_resolver: ThreadSafeDNSResolver,
+        via: Option<(String, OutboundHandlerRegistry)>,
     ) -> Self {
-        // TODO(dev0): support remote content manager via proxy
-        let client = HttpClient::new(dns_resolver, None, None)
+        let (proxy, outbounds) = via.unzip();
+        let client = HttpClient::new(dns_resolver, outbounds, None)
             .expect("failed to create http client");
         Self {
             url: url.into(),
@@ -39,6 +42,7 @@ impl Vehicle {
             },
             headers,
             http_client: client,
+            proxy,
         }
     }
 }
@@ -48,7 +52,7 @@ impl ProviderVehicle for Vehicle {
     async fn read(&self) -> std::io::Result<Vec<u8>> {
         let headers = self.headers.header_map().clone();
         self.http_client
-            .get(&self.url.to_string(), headers)
+            .get_via(&self.url.to_string(), headers, self.proxy.as_deref())
             .await
             .map_err(|e| io::Error::other(format!("{e:#}")))?
             .try_fold(Vec::new(), |mut data, chunk| async move {
@@ -97,6 +101,7 @@ mod tests {
             None,
             Default::default(),
             r.clone() as ThreadSafeDNSResolver,
+            None,
         );
 
         let data = v.read().await.unwrap();
@@ -118,6 +123,7 @@ mod tests {
             None,
             Default::default(),
             Arc::new(EnhancedResolver::new_default().await) as ThreadSafeDNSResolver,
+            None,
         );
         let err = v.read().await.unwrap_err();
         assert!(err.to_string().contains("404"), "{err}");
@@ -146,6 +152,7 @@ mod tests {
             None,
             Default::default(),
             r.clone(),
+            None,
         );
         v.http_client = crate::app::http_client::HttpClient::new(
             r,
@@ -179,6 +186,7 @@ mod tests {
             None,
             Default::default(),
             r as ThreadSafeDNSResolver,
+            None,
         );
 
         assert_eq!(v.read().await.unwrap(), b"ok");
@@ -203,7 +211,14 @@ mod tests {
         let u = server.url("/headers").parse::<Uri>().unwrap();
         let p = std::env::temp_dir().join("test_http_vehicle_custom_headers");
         let r = Arc::new(EnhancedResolver::new_default().await);
-        let v = super::Vehicle::new(u, p, None, headers, r as ThreadSafeDNSResolver);
+        let v = super::Vehicle::new(
+            u,
+            p,
+            None,
+            headers,
+            r as ThreadSafeDNSResolver,
+            None,
+        );
 
         assert_eq!(v.read().await.unwrap(), b"ok");
         mock.assert();
@@ -213,13 +228,55 @@ mod tests {
         url: String,
         headers: crate::common::http::HttpHeaders,
     ) -> anyhow::Result<super::Vehicle> {
+        vehicle_via(url, headers, None).await
+    }
+
+    async fn vehicle_via(
+        url: String,
+        headers: crate::common::http::HttpHeaders,
+        via: Option<(String, crate::proxy::utils::OutboundHandlerRegistry)>,
+    ) -> anyhow::Result<super::Vehicle> {
         Ok(super::Vehicle::new(
             url.parse::<Uri>()?,
             "unused",
             None,
             headers,
             Arc::new(EnhancedResolver::new_default().await) as ThreadSafeDNSResolver,
+            via,
         ))
+    }
+
+    #[tokio::test]
+    async fn downloads_through_the_named_proxy_only() -> anyhow::Result<()> {
+        use crate::proxy::{AnyOutboundHandler, direct};
+        initialize();
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/sub");
+            then.status(200).body("ok");
+        });
+        let registry: crate::proxy::utils::OutboundHandlerRegistry =
+            Default::default();
+        let url = server.url("/sub");
+
+        let missing = vehicle_via(
+            url.clone(),
+            Default::default(),
+            Some(("group".to_owned(), registry.clone())),
+        )
+        .await?;
+        let err = missing.read().await.err().map(|e| e.to_string());
+        assert!(
+            err.as_deref().is_some_and(|e| e.contains("not found")),
+            "{err:?}"
+        );
+
+        registry.write().await.insert(
+            "group".to_owned(),
+            Arc::new(direct::Handler::new("group")) as AnyOutboundHandler,
+        );
+        assert_eq!(missing.read().await?, b"ok");
+        Ok(())
     }
 
     #[tokio::test]

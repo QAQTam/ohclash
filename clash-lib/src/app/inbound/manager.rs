@@ -198,6 +198,7 @@ impl InboundManager {
                         Some(cwd.as_str()),
                         header,
                         dns_resolver.clone(),
+                        None,
                     );
                     (Arc::new(v), Duration::from_secs(http.interval.unwrap_or(86400)))
                 }

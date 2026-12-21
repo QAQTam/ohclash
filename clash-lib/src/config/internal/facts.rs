@@ -167,6 +167,20 @@ pub struct GroupFacts {
 }
 
 /// First string value under `key`, searching nested objects.
+/// The `dialer-proxy` of `proxy`.
+pub(crate) fn connect_via(
+    proxy: &super::proxy::OutboundProxyProtocol,
+) -> Option<String> {
+    match proxy {
+        // Plugins keep raw options; use the reference parsing chose.
+        #[cfg(feature = "plugin")]
+        super::proxy::OutboundProxyProtocol::Plugin(p) => p.connect_via.clone(),
+        p => serde_json::to_value(p)
+            .ok()
+            .and_then(|v| find_str(&v, "connect-via")),
+    }
+}
+
 fn find_str(v: &serde_json::Value, key: &str) -> Option<String> {
     match v {
         serde_json::Value::Object(m) => m
@@ -252,14 +266,7 @@ impl From<&Config> for ConfigFacts {
             .proxies
             .values()
             .filter_map(|p| match p {
-                // Plugins keep raw options; use the reference parsing chose.
-                #[cfg(feature = "plugin")]
-                OutboundProxy::ProxyServer(
-                    super::proxy::OutboundProxyProtocol::Plugin(p),
-                ) => p.connect_via.clone(),
-                OutboundProxy::ProxyServer(p) => serde_json::to_value(p)
-                    .ok()
-                    .and_then(|v| find_str(&v, "connect-via")),
+                OutboundProxy::ProxyServer(p) => connect_via(p),
                 OutboundProxy::ProxyGroup(_) => None,
             })
             .collect();
