@@ -1,0 +1,79 @@
+name: Bump Darling
+
+# Darling's bucket keeps about a week of nightlies, and the merge queue
+# downloads the pinned one on every run. Move the pin to the newest nightly
+# once it is five days old, which leaves a few days to merge the PR.
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Update the pin
+        id: pin
+        env:
+          FORCE: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          set -euo pipefail
+          base=https://objectstorage.eu-frankfurt-1.oraclecloud.com/n/frkl6trjljgg/b/darlinghq/o
+          file=.github/darling/Dockerfile
+          current=$(sed -n 's/^ARG DARLING_DATE=//p' "$file")
+          age=$(( ($(date -u +%s) - $(date -u -d "$current" +%s)) / 86400 ))
+          if [ "$FORCE" != true ] && [ "$age" -lt 5 ]; then
+            echo "Pinned nightly $current is $age days old"
+            exit 0
+          fi
+
+          sums=$(curl -fsS --retry 5 "$base/?prefix=nightly/" |
+            jq -r '[.objects[].name | select(endswith("-SHA256SUMS"))] | sort | last')
+          build=${sums##*/}
+          build=${build%-SHA256SUMS}
+          IFS=- read -r _ date commit <<<"$build"
+          curl -fsS --retry 5 "$base/$sums" -o "$RUNNER_TEMP/sums"
+          digest() { awk -v n="$build-$1.tar.xz" '$2 == n { print $1 }' "$RUNNER_TEMP/sums"; }
+          host=$(digest host-x86_64)
+          macho=$(digest macho)
+          : "${host:?}" "${macho:?}"
+
+          sed -i \
+            -e "s/^ARG DARLING_DATE=.*/ARG DARLING_DATE=$date/" \
+            -e "s/^ARG DARLING_COMMIT=.*/ARG DARLING_COMMIT=$commit/" \
+            -e "s/^ARG DARLING_HOST_SHA256=.*/ARG DARLING_HOST_SHA256=$host/" \
+            -e "s/^ARG DARLING_MACHO_SHA256=.*/ARG DARLING_MACHO_SHA256=$macho/" \
+            "$file"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+      # PRs opened with github.token do not trigger CI.
+      - uses: actions/create-github-app-token@v3
+        if: steps.pin.outputs.build
+        id: app-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
+      - uses: peter-evans/create-pull-request@v8
+        if: steps.pin.outputs.build
+        id: pr
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          branch: ci/darling-nightly
+          commit-message: "ci: bump Darling to ${{ steps.pin.outputs.build }}"
+          title: "ci: bump Darling to ${{ steps.pin.outputs.build }}"
+          body: |
+            Moves the Darling pin in `.github/darling/Dockerfile` to the newest nightly before the pinned one leaves Darling's bucket. The merge queue runs the `x86_64-apple-darwin` tests against it.
+          delete-branch: true
+
+      - name: Merge once checks pass
+        if: steps.pr.outputs.pull-request-number
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR: ${{ steps.pr.outputs.pull-request-number }}
+        run: gh pr merge "$PR" --auto -R "$GITHUB_REPOSITORY"
