@@ -2,7 +2,6 @@ use std::{collections::HashMap, fmt, io, sync::Arc};
 
 use async_trait::async_trait;
 use tokio::sync::RwLock;
-use tracing::warn;
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
@@ -16,9 +15,7 @@ use crate::{
 
 pub type OutboundHandlerRegistry = Arc<RwLock<HashMap<String, AnyOutboundHandler>>>;
 
-/// A globally-shared DIRECT handler used as the fallback when a named proxy
-/// cannot be found in the registry.  Avoids allocating a new `Handler` on
-/// every lookup miss.
+/// The handler for DIRECT, which the registry does not hold.
 pub(crate) static FALLBACK_DIRECT: std::sync::LazyLock<AnyOutboundHandler> =
     std::sync::LazyLock::new(|| {
         Arc::new(direct::Handler::new(PROXY_DIRECT)) as AnyOutboundHandler
@@ -47,22 +44,20 @@ impl SharedOutboundHandler {
         Self { name, registry }
     }
 
-    async fn get_inner(&self) -> AnyOutboundHandler {
-        match self.registry.read().await.get(&self.name).cloned() {
-            Some(h) => h,
-            None => {
-                // Only warn when the proxy name is not the well-known DIRECT
-                // constant.  DIRECT is never inserted into the registry
-                // explicitly, so a miss is expected and silent.
-                if self.name != PROXY_DIRECT {
-                    warn!(
-                        proxy = %self.name,
-                        "proxy not found in registry, falling back to DIRECT"
-                    );
-                }
-                FALLBACK_DIRECT.clone()
-            }
+    /// DIRECT is never inserted into the registry. Any other name passed
+    /// config validation, so a miss means its group is not loaded yet: fail
+    /// rather than dial around it.
+    async fn get_inner(&self) -> io::Result<AnyOutboundHandler> {
+        if let Some(h) = self.registry.read().await.get(&self.name).cloned() {
+            return Ok(h);
         }
+        if self.name == PROXY_DIRECT {
+            return Ok(FALLBACK_DIRECT.clone());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            format!("proxy {} is not loaded yet", self.name),
+        ))
     }
 }
 
@@ -90,7 +85,10 @@ impl OutboundHandler for SharedOutboundHandler {
     }
 
     async fn support_udp(&self) -> bool {
-        self.get_inner().await.support_udp().await
+        match self.get_inner().await {
+            Ok(h) => h.support_udp().await,
+            Err(_) => false,
+        }
     }
 
     async fn connect_stream(
@@ -98,7 +96,7 @@ impl OutboundHandler for SharedOutboundHandler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
-        self.get_inner().await.connect_stream(sess, resolver).await
+        self.get_inner().await?.connect_stream(sess, resolver).await
     }
 
     async fn connect_datagram(
@@ -107,12 +105,35 @@ impl OutboundHandler for SharedOutboundHandler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedDatagram> {
         self.get_inner()
-            .await
+            .await?
             .connect_datagram(sess, resolver)
             .await
     }
 
     async fn support_connector(&self) -> ConnectorType {
-        self.get_inner().await.support_connector().await
+        match self.get_inner().await {
+            Ok(h) => h.support_connector().await,
+            Err(_) => ConnectorType::None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{proxy::utils::test_utils::noop::NoopResolver, session::Session};
+
+    #[tokio::test]
+    async fn an_unloaded_proxy_fails_instead_of_dialing_direct() {
+        let handler =
+            SharedOutboundHandler::new("auto".to_owned(), Default::default());
+        let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
+        let err = handler
+            .connect_stream(&Session::default(), resolver)
+            .await
+            .err()
+            .map(|e| e.kind());
+        assert_eq!(err, Some(io::ErrorKind::NotConnected));
+        assert!(!handler.support_udp().await);
     }
 }

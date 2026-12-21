@@ -163,6 +163,13 @@ pub trait ClashResolver: Sync + Send {
         None
     }
 
+    /// For proxy-provider downloads, if a main nameserver dials through a
+    /// proxy, which may wait for the download: `proxy-server-nameserver`, else
+    /// `default-nameserver`.
+    fn provider_resolver(&self) -> Option<ThreadSafeDNSResolver> {
+        None
+    }
+
     /// Clear all in-memory caches (DNS response cache, reverse lookup cache).
     /// Called under memory pressure to free RSS.  Default no-op for resolvers
     /// that don't cache (e.g. SystemResolver).
