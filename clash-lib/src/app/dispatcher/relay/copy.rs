@@ -386,7 +386,8 @@ impl<T> Half<T> {
         }
     }
 
-    /// `limit` is the idle limit while reading; `close` while closing.
+    /// `limit` is the idle limit while reading; `close` while closing, and
+    /// while data waits for the writer: a reader that pauses keeps it.
     fn deadline(
         &self,
         last: Instant,
@@ -394,8 +395,10 @@ impl<T> Half<T> {
         close: Duration,
     ) -> Option<Instant> {
         match self.dir {
-            Dir::Reading | Dir::Writing => Some(last + limit),
-            Dir::Flushing(None) | Dir::ShuttingDown(None) => Some(last + close),
+            Dir::Reading => Some(last + limit),
+            Dir::Writing | Dir::Flushing(None) | Dir::ShuttingDown(None) => {
+                Some(last + close)
+            }
             Dir::Flushing(Some(d)) | Dir::ShuttingDown(Some(d)) => Some(d),
             Dir::Done => None,
         }
@@ -410,9 +413,9 @@ impl<T> Half<T> {
         close: Duration,
     ) -> Result<bool, CopyBidirectionalError> {
         match self.dir {
-            Dir::Reading | Dir::Writing if last + limit <= now => {}
-            Dir::Flushing(None) | Dir::ShuttingDown(None) if last + close <= now => {
-            }
+            Dir::Reading if last + limit <= now => {}
+            Dir::Writing | Dir::Flushing(None) | Dir::ShuttingDown(None)
+                if last + close <= now => {}
             Dir::Flushing(Some(d)) | Dir::ShuttingDown(Some(d)) if d <= now => {
                 return Err(self.writer.err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -1302,6 +1305,32 @@ mod tests {
         let res = driver(&mut a, &mut b).await.unwrap();
         assert_eq!(res, (16 * 1024, 0));
         assert_eq!(peers.await.unwrap(), 16 * 1024);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn grace_keeps_data_the_reader_has_yet_to_take() -> anyhow::Result<()> {
+        // tiny pipe so the relay blocks writing to the client
+        let (mut client, mut a) = duplex(1024);
+        let (b, mut server) = duplex(16 * 1024);
+        let mut b = Faulty::new(b);
+
+        let peers = tokio::spawn(async move {
+            client.write_all(b"get").await?;
+            client.shutdown().await?;
+            server.read_exact(&mut [0u8; 3]).await?;
+            server.write_all(&[7u8; 8 * 1024]).await?;
+            server.shutdown().await?;
+            // the client pauses well past the 10s grace
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).await?;
+            io::Result::Ok(got.len())
+        });
+
+        let res = driver(&mut a, &mut b).await?;
+        anyhow::ensure!(res == (3, 8 * 1024), "relayed {res:?}");
+        anyhow::ensure!(peers.await?? == 8 * 1024, "client lost data");
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
