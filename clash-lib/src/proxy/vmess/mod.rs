@@ -8,7 +8,7 @@ use crate::{
     app::dns::ThreadSafeDNSResolver,
     impl_default_connector,
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
-    session::Session,
+    session::{ConnectStageName, Session},
 };
 use async_trait::async_trait;
 use erased_serde::Serialize as ErasedSerialize;
@@ -169,8 +169,28 @@ impl OutboundHandler for Handler {
             )
             .await?;
 
-        let stream = self.wrap_transport(stream).await?;
-        let s = self.builder(sess)?.proxy_stream(stream).await?;
+        let transport_started = std::time::Instant::now();
+        let transport_result = self.wrap_transport(stream).await;
+        sess.connect_diagnostics.record(
+            ConnectStageName::ProxyTransport,
+            transport_started,
+            &transport_result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|err| io::Error::other(err.to_string())),
+        );
+        let stream = transport_result?;
+        let handshake_started = std::time::Instant::now();
+        let handshake_result = self.builder(sess)?.proxy_stream(stream).await;
+        sess.connect_diagnostics.record(
+            ConnectStageName::ProxyHandshake,
+            handshake_started,
+            &handshake_result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|err| io::Error::other(err.to_string())),
+        );
+        let s = handshake_result?;
         Ok(Connected::via(s, self.name(), chain))
     }
 

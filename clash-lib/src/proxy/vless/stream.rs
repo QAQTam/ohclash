@@ -8,7 +8,10 @@ use bytes::{BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::{debug, error};
 
-use crate::{proxy::AnyStream, session::SocksAddr};
+use crate::{
+    proxy::AnyStream,
+    session::{ConnectDiagnostics, ConnectStageName, SocksAddr},
+};
 
 const VLESS_VERSION: u8 = 0;
 const VLESS_COMMAND_TCP: u8 = 1;
@@ -62,15 +65,37 @@ pub struct VlessStream {
     destination: SocksAddr,
     is_udp: bool,
     flow: Option<String>,
+    diagnostics: ConnectDiagnostics,
+    handshake_started: Option<std::time::Instant>,
+    handshake_recorded: bool,
 }
 
 impl VlessStream {
+    #[cfg(test)]
     pub fn new(
         stream: AnyStream,
         uuid: &str,
         destination: &SocksAddr,
         is_udp: bool,
         flow: Option<String>,
+    ) -> io::Result<Self> {
+        Self::new_with_diagnostics(
+            stream,
+            uuid,
+            destination,
+            is_udp,
+            flow,
+            ConnectDiagnostics::default(),
+        )
+    }
+
+    pub fn new_with_diagnostics(
+        stream: AnyStream,
+        uuid: &str,
+        destination: &SocksAddr,
+        is_udp: bool,
+        flow: Option<String>,
+        diagnostics: ConnectDiagnostics,
     ) -> io::Result<Self> {
         let uuid = uuid::Uuid::parse_str(uuid).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "invalid UUID format")
@@ -106,7 +131,24 @@ impl VlessStream {
             destination: destination.clone(),
             is_udp,
             flow,
+            diagnostics,
+            handshake_started: None,
+            handshake_recorded: false,
         })
+    }
+
+    fn record_handshake(&mut self, result: &io::Result<()>) {
+        if self.handshake_recorded {
+            return;
+        }
+        if let Some(started) = self.handshake_started {
+            self.diagnostics.record(
+                ConnectStageName::ProxyHandshake,
+                started,
+                result,
+            );
+            self.handshake_recorded = true;
+        }
     }
 
     fn build_handshake_header(&self) -> BytesMut {
@@ -224,6 +266,7 @@ impl VlessStream {
                 }
                 ReadState::Open => {
                     debug!("VLESS handshake completed successfully");
+                    self.record_handshake(&Ok(()));
                     return Poll::Ready(Ok(()));
                 }
             }
@@ -256,7 +299,14 @@ impl AsyncRead for VlessStream {
                 }
                 return Poll::Ready(Ok(()));
             }
-            ready!(this.poll_response(cx))?;
+            let response = ready!(this.poll_response(cx));
+            if let Err(err) = &response {
+                this.record_handshake(&Err(io::Error::new(
+                    err.kind(),
+                    err.to_string(),
+                )));
+            }
+            response?;
         }
 
         Pin::new(&mut this.inner).poll_read(cx, buf)
@@ -281,6 +331,7 @@ impl AsyncWrite for VlessStream {
                         header: this.build_handshake_header(),
                         pos: 0,
                     };
+                    this.handshake_started = Some(std::time::Instant::now());
                 }
                 WriteState::Sending { header, pos } => {
                     // Coalesce the unsent header with a bounded prefix of
@@ -295,11 +346,24 @@ impl AsyncWrite for VlessStream {
                         Pin::new(&mut this.inner).poll_write(cx, &header[*pos..]);
                     header.truncate(header_len);
 
-                    let n = ready!(res).inspect_err(|e| {
-                        error!("Failed to send VLESS handshake: {}", e)
-                    })?;
+                    let n = match ready!(res) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            error!("Failed to send VLESS handshake: {}", err);
+                            this.record_handshake(&Err(io::Error::new(
+                                err.kind(),
+                                err.to_string(),
+                            )));
+                            return Poll::Ready(Err(err));
+                        }
+                    };
                     if n == 0 {
-                        return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                        let err = io::Error::from(io::ErrorKind::WriteZero);
+                        this.record_handshake(&Err(io::Error::new(
+                            err.kind(),
+                            err.to_string(),
+                        )));
+                        return Poll::Ready(Err(err));
                     }
                     if n < remaining {
                         *pos += n;

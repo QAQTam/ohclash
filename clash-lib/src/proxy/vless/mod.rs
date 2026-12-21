@@ -84,7 +84,7 @@ impl Handler {
             s
         };
 
-        let vless_stream = SendHeader::new(VlessStream::new(
+        let vless_stream = SendHeader::new(VlessStream::new_with_diagnostics(
             s,
             &self.opts.uuid,
             &sess.destination,
@@ -94,6 +94,7 @@ impl Handler {
             } else {
                 None
             },
+            sess.connect_diagnostics.clone(),
         )?);
 
         if use_vision {
@@ -196,7 +197,8 @@ impl OutboundHandler for Handler {
             )
             .await?;
 
-        let s = self.inner_proxy_stream(stream, sess, false).await?;
+        let handshake_result = self.inner_proxy_stream(stream, sess, false).await;
+        let s = handshake_result?;
         Ok(Connected::via(s, self.name(), chain))
     }
 

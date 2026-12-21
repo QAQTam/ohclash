@@ -10,7 +10,7 @@ use crate::{
         },
         utils::new_udp_socket,
     },
-    session::{Network, Session, SocksAddr, Type},
+    session::{ConnectStageName, Network, Session, SocksAddr, Type},
 };
 
 use bytes::{BufMut, BytesMut};
@@ -133,22 +133,53 @@ async fn handshake(
     Ok((buf[1], dst))
 }
 
+/// Records the connection as failed if it ends with an error.
 #[instrument(skip(sess, s, dispatcher, authenticator))]
 pub async fn handle_tcp(
+    sess: &mut Session,
+    s: TcpStream,
+    dispatcher: Arc<Dispatcher>,
+    authenticator: ThreadSafeAuthenticator,
+) -> io::Result<()> {
+    let result = serve(sess, s, dispatcher.clone(), authenticator).await;
+    if let Err(err) = &result {
+        dispatcher.record_failed_connection(sess, &err.to_string());
+    }
+    result
+}
+
+async fn serve(
     sess: &mut Session,
     mut s: TcpStream,
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
 ) -> io::Result<()> {
     let mut buf = BytesMut::new();
-    let (cmd, dst) = tokio::time::timeout(
+    let accepted = std::time::Instant::now();
+    sess.connect_diagnostics.record(
+        ConnectStageName::InboundAccepted,
+        accepted,
+        &Ok(()),
+    );
+    let handshake_started = std::time::Instant::now();
+    let handshake_result = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         handshake(&mut s, &mut buf, &authenticator),
     )
     .await
     .map_err(|_| {
         io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 handshake timed out")
-    })??;
+    })
+    .and_then(|result| result);
+    sess.connect_diagnostics.record(
+        ConnectStageName::InboundHandshake,
+        handshake_started,
+        &handshake_result
+            .as_ref()
+            .map(|_| ())
+            .map_err(|err| io::Error::other(err.to_string())),
+    );
+    let (cmd, dst) = handshake_result?;
 
     match cmd {
         socks_command::CONNECT => {

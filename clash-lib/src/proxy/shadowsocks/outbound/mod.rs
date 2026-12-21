@@ -19,7 +19,7 @@ use crate::{
         transport::TransportLayer,
         utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
     },
-    session::Session,
+    session::{ConnectStageName, Session},
 };
 use async_trait::async_trait;
 use erased_serde::Serialize as ErasedSerialize;
@@ -86,7 +86,10 @@ impl Handler {
             (sess.destination.host(), sess.destination.port()),
         );
 
-        Ok(Box::new(SendHeader::new(ShadowSocksStream::new(stream))))
+        Ok(Box::new(SendHeader::new(ShadowSocksStream::new(
+            stream,
+            Some(sess.connect_diagnostics.clone()),
+        ))))
     }
 
     fn server_config(&self) -> Result<ServerConfig, io::Error> {
@@ -183,7 +186,19 @@ impl OutboundHandler for Handler {
             )
             .await?;
 
-        let s = self.proxy_stream(stream, sess, resolver).await?;
+        // On success the stream records the handshake once the address is
+        // sent with the first write.
+        let handshake_started = std::time::Instant::now();
+        let s = self
+            .proxy_stream(stream, sess, resolver)
+            .await
+            .inspect_err(|err| {
+                sess.connect_diagnostics.record(
+                    ConnectStageName::ProxyHandshake,
+                    handshake_started,
+                    &Err(io::Error::new(err.kind(), err.to_string())),
+                );
+            })?;
         Ok(Connected::via(s, self.name(), chain))
     }
 

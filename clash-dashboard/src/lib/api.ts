@@ -80,6 +80,7 @@ export interface Connection {
     remoteDestination?: string;
     sniffHost?: string;
     asn?: string;
+    connectTrace?: ConnectStage[];
   };
   upload: number;
   download: number;
@@ -87,6 +88,64 @@ export interface Connection {
   chains: string[];
   rule: string;
   rulePayload: string;
+}
+
+export interface ConnectStage {
+  name: ConnectStageName;
+  offsetMs: number;
+  durationMs: number;
+  outcome: 'success' | 'failure' | 'closed';
+  error?: string;
+}
+
+export type ConnectStageName =
+  | 'inbound_accepted'
+  | 'inbound_handshake'
+  | 'inbound_received'
+  | 'target_resolution'
+  | 'route_selection'
+  | 'outbound_connect'
+  | 'destination_dns'
+  | 'tcp_connect'
+  | 'proxy_handshake'
+  | 'proxy_transport'
+  | 'inbound_datagram_received'
+  | 'destination_resolution'
+  | 'udp_association'
+  | 'first_packet_sent'
+  | 'first_response_received'
+  | 'connection_failed'
+  | 'connection_closed'
+  | 'connection_ended';
+
+export interface ConnectionDiagnostic {
+  id: string;
+  recordedAt?: string;
+  host: string;
+  inbound: string;
+  source?: string;
+  network?: string;
+  source_ip?: string;
+  destination_port?: number;
+  start?: string;
+  closedAt?: string;
+  connectDurationMs?: number;
+  upload?: number;
+  download?: number;
+  chains?: string[];
+  rule?: string;
+  rulePayload?: string;
+  asn?: string;
+  error?: string;
+  stages?: ConnectStage[];
+  connectTrace?: ConnectStage[];
+}
+
+export interface ConnectionDiagnosticDetail {
+  id: string;
+  status: 'active' | 'closed' | 'failed';
+  stages: ConnectStage[];
+  error?: string;
 }
 
 export interface TrafficData {
@@ -135,6 +194,8 @@ export interface ConnectionsData {
   downloadTotal: number;
   uploadTotal: number;
   memory?: number;
+  recentFailures?: ConnectionDiagnostic[];
+  recentClosed?: ConnectionDiagnostic[];
 }
 
 // HTTP client
@@ -257,6 +318,8 @@ export const getConnections = () => request<ConnectionsData>('/connections');
 export const closeAllConnections = () => request<void>('/connections', { method: 'DELETE' });
 export const closeConnection = (id: string) =>
   request<void>(`/connections/${encodeURIComponent(id)}`, { method: 'DELETE' });
+export const getConnectionDiagnostic = (id: string) =>
+  request<ConnectionDiagnosticDetail>(`/connections/${encodeURIComponent(id)}`);
 
 // Caches
 export const flushFakeIpCache = () => request<void>('/cache/fakeip/flush', { method: 'POST' });

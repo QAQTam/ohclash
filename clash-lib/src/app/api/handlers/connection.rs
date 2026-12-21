@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     response::IntoResponse,
-    routing::{delete, get},
+    routing::get,
 };
 
 use crate::{
@@ -28,7 +28,10 @@ pub fn routes(
 ) -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(get_connections).delete(close_all_connection))
-        .route("/{id}", delete(close_connection))
+        .route(
+            "/{id}",
+            get(get_connection_diagnostic).delete(close_connection),
+        )
         .with_state(ConnectionState { components })
 }
 
@@ -43,6 +46,16 @@ async fn close_connection(
     let mgr = state.statistics_manager();
     mgr.close(id);
     format!("connection {id} closed").into_response()
+}
+
+async fn get_connection_diagnostic(
+    State(state): State<ConnectionState>,
+    Path(id): Path<uuid::Uuid>,
+) -> impl IntoResponse {
+    match state.statistics_manager().connection_diagnostic(id) {
+        Some(diagnostic) => Json(diagnostic).into_response(),
+        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn close_all_connection(

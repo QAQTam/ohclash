@@ -109,7 +109,11 @@ impl RuntimeComponents {
         proxy::utils::set_tcp_keepalive_disabled(self.disable_keep_alive);
         let settings = &self.experimental;
         self.statistics_manager
-            .activate(&self.dns_resolver, settings.closed_flows_cap)
+            .activate(
+                &self.dns_resolver,
+                settings.closed_flows_cap,
+                settings.connection_diagnostics_retention_secs,
+            )
             .await;
         anytls::set_buffer_config(
             settings

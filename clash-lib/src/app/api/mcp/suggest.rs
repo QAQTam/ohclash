@@ -213,6 +213,8 @@ mod tests {
             upload_total: 1,
             download_total: 0,
             start_time: Utc::now(),
+            closed_at: Utc::now(),
+            connect_duration_ms: 0.0,
             proxy_chain: chain.iter().map(|name| name.to_string()).collect(),
             rule: "Match".into(),
             rule_payload: String::new(),
@@ -223,6 +225,7 @@ mod tests {
             inbound: String::new(),
             country: None,
             asn: None,
+            connect_trace: Default::default(),
         };
         let outbound = |chain: &[&str]| {
             let c = cluster(

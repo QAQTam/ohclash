@@ -1,9 +1,15 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use tokio::sync::oneshot::{Receiver, channel};
 use tracing::debug;
 
-use crate::{app::router::RuleMatcher, session::Session};
+use crate::{
+    app::router::RuleMatcher,
+    session::{ConnectStageName, ConnectStageOutcome, Session},
+};
 
 use super::statistics_manager::{Manager, TrackerInfo};
 
@@ -11,6 +17,7 @@ use super::statistics_manager::{Manager, TrackerInfo};
 pub struct Tracker {
     manager: Arc<Manager>,
     info: Arc<TrackerInfo>,
+    terminal_recorded: AtomicBool,
 }
 
 impl Tracker {
@@ -32,7 +39,14 @@ impl Tracker {
             ..Default::default()
         });
         manager.track(info.clone(), close);
-        (Self { manager, info }, closed)
+        (
+            Self {
+                manager,
+                info,
+                terminal_recorded: AtomicBool::new(false),
+            },
+            closed,
+        )
     }
 
     #[cfg(test)]
@@ -49,10 +63,29 @@ impl Tracker {
     pub fn download(&self, n: usize) {
         self.info.account_download(&self.manager, n);
     }
+
+    pub(crate) fn record_terminal(
+        &self,
+        name: ConnectStageName,
+        outcome: ConnectStageOutcome,
+        error: Option<String>,
+    ) {
+        if !self.terminal_recorded.swap(true, Ordering::AcqRel) {
+            self.info
+                .session_holder
+                .connect_diagnostics
+                .record_event(name, outcome, error);
+        }
+    }
 }
 
 impl Drop for Tracker {
     fn drop(&mut self) {
+        self.record_terminal(
+            ConnectStageName::ConnectionClosed,
+            ConnectStageOutcome::Closed,
+            None,
+        );
         debug!("untrack connection: {}", self.info.uuid);
         self.manager.untrack(self.info.uuid);
     }

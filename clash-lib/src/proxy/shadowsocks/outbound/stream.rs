@@ -3,7 +3,10 @@ use std::{fmt::Debug, pin::Pin};
 use shadowsocks::ProxyClientStream;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::proxy::AnyStream;
+use crate::{
+    proxy::AnyStream,
+    session::{ConnectDiagnostics, ConnectStageName},
+};
 
 /// Upper bound for the payload of the first write.
 ///
@@ -18,13 +21,22 @@ const MAX_FIRST_WRITE: usize = 0x3FFF - 259 - 2;
 pub struct ShadowSocksStream {
     inner: ProxyClientStream<AnyStream>,
     first_write_done: bool,
+    /// The address goes out with the first write, which completes the
+    /// handshake stage.
+    diagnostics: Option<ConnectDiagnostics>,
+    handshake_started: Option<std::time::Instant>,
 }
 
 impl ShadowSocksStream {
-    pub fn new(inner: ProxyClientStream<AnyStream>) -> Self {
+    pub fn new(
+        inner: ProxyClientStream<AnyStream>,
+        diagnostics: Option<ConnectDiagnostics>,
+    ) -> Self {
         Self {
             inner,
             first_write_done: false,
+            diagnostics,
+            handshake_started: None,
         }
     }
 }
@@ -55,11 +67,25 @@ impl AsyncWrite for ShadowSocksStream {
         let buf = if this.first_write_done {
             buf
         } else {
+            this.handshake_started
+                .get_or_insert_with(std::time::Instant::now);
             &buf[..buf.len().min(MAX_FIRST_WRITE)]
         };
         let res = Pin::new(&mut this.inner).poll_write(cx, buf);
-        if res.is_ready() {
+        if let std::task::Poll::Ready(result) = &res {
             this.first_write_done = true;
+            if let (Some(diagnostics), Some(started)) =
+                (this.diagnostics.take(), this.handshake_started)
+            {
+                diagnostics.record(
+                    ConnectStageName::ProxyHandshake,
+                    started,
+                    &result
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|e| std::io::Error::new(e.kind(), e.to_string())),
+                );
+            }
         }
         res
     }
@@ -104,7 +130,7 @@ mod tests {
             &cfg,
             Address::DomainNameAddress("example.org".to_owned(), 443),
         );
-        let mut client = ShadowSocksStream::new(client);
+        let mut client = ShadowSocksStream::new(client, None);
 
         // Larger than one AEAD packet, as a relay copying 64 KiB at a time
         // would produce.
@@ -147,6 +173,34 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn the_first_write_completes_the_handshake_stage() -> anyhow::Result<()> {
+        use crate::session::{ConnectDiagnostics, ConnectStageName};
+        let cfg = ServerConfig::new(
+            ("127.0.0.1", 8388),
+            "FzcLbKs2dY9mhL",
+            CipherKind::AES_256_GCM,
+        )?;
+        let (client_io, _server_io) = tokio::io::duplex(1024 * 1024);
+        let diagnostics = ConnectDiagnostics::default();
+        let mut client = ShadowSocksStream::new(
+            ProxyClientStream::from_stream(
+                Context::new_shared(ServerType::Local),
+                Box::new(client_io) as _,
+                &cfg,
+                Address::DomainNameAddress("example.org".to_owned(), 443),
+            ),
+            Some(diagnostics.clone()),
+        );
+        assert!(diagnostics.snapshot().is_empty());
+        client.write_all(b"hello").await?;
+        client.write_all(b"again").await?;
+        let stages = diagnostics.snapshot();
+        assert_eq!(stages.len(), 1);
+        assert_eq!(stages[0].name, ConnectStageName::ProxyHandshake);
+        Ok(())
+    }
+
     /// `SendHeader` relies on this.
     #[tokio::test]
     async fn an_empty_write_sends_the_address() -> anyhow::Result<()> {
@@ -160,12 +214,15 @@ mod tests {
             let cfg = ServerConfig::new(("127.0.0.1", 8388), password, method)?;
             let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
             let addr = Address::DomainNameAddress("example.org".to_owned(), 22);
-            let mut client = ShadowSocksStream::new(ProxyClientStream::from_stream(
-                Context::new_shared(ServerType::Local),
-                Box::new(client_io) as _,
-                &cfg,
-                addr.clone(),
-            ));
+            let mut client = ShadowSocksStream::new(
+                ProxyClientStream::from_stream(
+                    Context::new_shared(ServerType::Local),
+                    Box::new(client_io) as _,
+                    &cfg,
+                    addr.clone(),
+                ),
+                None,
+            );
             assert_eq!(client.write(b"").await?, 0);
             client.flush().await?;
 

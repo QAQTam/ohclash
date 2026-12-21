@@ -9,6 +9,8 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::FromStr,
+    sync::{Arc, Mutex},
+    time::Instant,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -498,6 +500,207 @@ pub struct Session {
     /// Set by the router when a rule needs it.
     #[serde(skip)]
     pub process: Option<std::sync::Arc<ProcessInfo>>,
+    /// Shared timing data for one proxied connection.
+    #[serde(skip)]
+    pub connect_diagnostics: ConnectDiagnostics,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectStage {
+    pub name: ConnectStageName,
+    pub offset_ms: f64,
+    pub duration_ms: f64,
+    pub outcome: ConnectStageOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectStageName {
+    InboundAccepted,
+    InboundHandshake,
+    InboundReceived,
+    TargetResolution,
+    RouteSelection,
+    OutboundConnect,
+    DestinationDns,
+    TcpConnect,
+    ProxyHandshake,
+    ProxyTransport,
+    InboundDatagramReceived,
+    DestinationResolution,
+    UdpAssociation,
+    FirstPacketSent,
+    FirstResponseReceived,
+    ConnectionFailed,
+    ConnectionClosed,
+    ConnectionEnded,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectStageOutcome {
+    Success,
+    Failure,
+    Closed,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectDiagnostics(Arc<Mutex<DiagnosticState>>);
+
+#[derive(Debug)]
+struct DiagnosticState {
+    started: Instant,
+    stages: Vec<ConnectStage>,
+}
+
+impl DiagnosticState {
+    const MAX_STAGES: usize = 64;
+
+    fn push_stage(&mut self, stage: ConnectStage) {
+        if self.stages.len() == Self::MAX_STAGES {
+            let index = self
+                .stages
+                .iter()
+                .position(|stage| {
+                    !matches!(
+                        stage.name,
+                        ConnectStageName::InboundReceived
+                            | ConnectStageName::InboundDatagramReceived
+                            | ConnectStageName::InboundAccepted
+                            | ConnectStageName::RouteSelection
+                    )
+                })
+                .unwrap_or(0);
+            self.stages.remove(index);
+        }
+        self.stages.push(stage);
+    }
+}
+
+impl Default for ConnectDiagnostics {
+    fn default() -> Self {
+        Self::with_start(Instant::now())
+    }
+}
+
+impl ConnectDiagnostics {
+    pub fn with_start(started: Instant) -> Self {
+        Self(Arc::new(Mutex::new(DiagnosticState {
+            started,
+            stages: Vec::new(),
+        })))
+    }
+
+    pub fn record(
+        &self,
+        name: ConnectStageName,
+        started: Instant,
+        result: &std::io::Result<()>,
+    ) {
+        let (outcome, error) = match result {
+            Ok(()) => (ConnectStageOutcome::Success, None),
+            Err(err) => (ConnectStageOutcome::Failure, Some(err.to_string())),
+        };
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let duration = started.elapsed();
+        let offset = state.started.elapsed().saturating_sub(duration);
+        state.push_stage(ConnectStage {
+            name,
+            offset_ms: offset.as_secs_f64() * 1_000.0,
+            duration_ms: duration.as_secs_f64() * 1_000.0,
+            outcome,
+            error,
+        });
+    }
+
+    pub fn snapshot(&self) -> Vec<ConnectStage> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stages
+            .clone()
+    }
+
+    pub fn fork(&self) -> Self {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self(Arc::new(Mutex::new(DiagnosticState {
+            started: state.started,
+            stages: state.stages.clone(),
+        })))
+    }
+
+    pub fn record_event(
+        &self,
+        name: ConnectStageName,
+        outcome: ConnectStageOutcome,
+        error: Option<String>,
+    ) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let offset = state.started.elapsed();
+        state.push_stage(ConnectStage {
+            name,
+            offset_ms: offset.as_secs_f64() * 1_000.0,
+            duration_ms: 0.0,
+            outcome,
+            error,
+        });
+    }
+
+    pub fn record_event_at(
+        &self,
+        name: ConnectStageName,
+        at: Instant,
+        outcome: ConnectStageOutcome,
+        error: Option<String>,
+    ) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let offset = at.saturating_duration_since(state.started);
+        state.push_stage(ConnectStage {
+            name,
+            offset_ms: offset.as_secs_f64() * 1_000.0,
+            duration_ms: 0.0,
+            outcome,
+            error,
+        });
+    }
+
+    pub fn record_event_once(
+        &self,
+        name: ConnectStageName,
+        outcome: ConnectStageOutcome,
+        error: Option<String>,
+    ) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.stages.iter().any(|stage| stage.name == name) {
+            return;
+        }
+        let offset = state.started.elapsed();
+        state.push_stage(ConnectStage {
+            name,
+            offset_ms: offset.as_secs_f64() * 1_000.0,
+            duration_ms: 0.0,
+            outcome,
+            error,
+        });
+    }
 }
 
 impl Session {
@@ -554,6 +757,7 @@ impl Default for Session {
             asn_number: None,
             inbound_user: None,
             process: None,
+            connect_diagnostics: ConnectDiagnostics::default(),
         }
     }
 }

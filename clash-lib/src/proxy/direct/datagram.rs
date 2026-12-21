@@ -4,7 +4,7 @@ use crate::{
         datagram::{PacketIo, UdpPacket, check_sent},
         utils::ToCanonical,
     },
-    session::SocksAddr,
+    session::{ConnectDiagnostics, ConnectStageName, SocksAddr},
 };
 use std::{
     collections::HashMap,
@@ -51,6 +51,7 @@ impl Drop for DirectOutgoing {
 pub(crate) struct DirectUdpIo {
     socket: UdpSocket,
     resolver: ThreadSafeDNSResolver,
+    diagnostics: ConnectDiagnostics,
     /// The socket is AF_INET6 (dual-stack): IPv4 destinations need mapping.
     is_ipv6: bool,
     recv_buf: Vec<u8>,
@@ -64,10 +65,19 @@ pub(crate) struct DirectUdpIo {
 
 impl DirectUdpIo {
     pub fn new(socket: UdpSocket, resolver: ThreadSafeDNSResolver) -> Self {
+        Self::with_diagnostics(socket, resolver, ConnectDiagnostics::default())
+    }
+
+    pub fn with_diagnostics(
+        socket: UdpSocket,
+        resolver: ThreadSafeDNSResolver,
+        diagnostics: ConnectDiagnostics,
+    ) -> Self {
         let is_ipv6 = socket.local_addr().is_ok_and(|a| a.is_ipv6());
         Self {
             socket,
             resolver,
+            diagnostics,
             is_ipv6,
             recv_buf: vec![0u8; 65535],
             ip_to_logical: HashMap::new(),
@@ -83,25 +93,39 @@ impl DirectUdpIo {
     ) -> JoinHandle<io::Result<SocketAddr>> {
         let is_ipv6 = self.is_ipv6;
         let resolver = self.resolver.clone();
+        let diagnostics = self.diagnostics.clone();
         tokio::spawn(async move {
-            let ip = if is_ipv6 {
-                resolver
-                    .resolve(&domain, false)
-                    .await
-                    .map_err(|_| io::Error::other("resolve domain failed"))?
-            } else {
-                resolver
-                    .resolve_v4(&domain, false)
-                    .await
-                    .map_err(|_| io::Error::other("resolve domain failed"))?
-                    .map(IpAddr::V4)
-            };
-            match ip {
-                Some(ip) => Ok(SocketAddr::from((ip, port))),
-                None => {
-                    Err(io::Error::other(format!("resolve domain failed: {domain}")))
+            let started = Instant::now();
+            let result = async {
+                let ip = if is_ipv6 {
+                    resolver
+                        .resolve(&domain, false)
+                        .await
+                        .map_err(|_| io::Error::other("resolve domain failed"))?
+                } else {
+                    resolver
+                        .resolve_v4(&domain, false)
+                        .await
+                        .map_err(|_| io::Error::other("resolve domain failed"))?
+                        .map(IpAddr::V4)
+                };
+                match ip {
+                    Some(ip) => Ok(SocketAddr::from((ip, port))),
+                    None => Err(io::Error::other(format!(
+                        "resolve domain failed: {domain}"
+                    ))),
                 }
             }
+            .await;
+            diagnostics.record(
+                ConnectStageName::DestinationDns,
+                started,
+                &result
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|err| io::Error::other(err.to_string())),
+            );
+            result
         })
     }
 }

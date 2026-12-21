@@ -11,7 +11,7 @@ use crate::{
         direct::datagram::DirectUdpIo,
         utils::{new_dual_stack_udp_socket, new_tcp_stream_happy_eyeballs},
     },
-    session::Session,
+    session::{ConnectStageName, Session},
 };
 use erased_serde::Serialize as ErasedSerialize;
 use std::collections::HashMap;
@@ -68,28 +68,52 @@ impl OutboundHandler for Handler {
             if let Some(ip) = sess.destination.ip() {
                 vec![std::net::SocketAddr::new(ip, port)]
             } else {
+                let dns_started = std::time::Instant::now();
                 let host = sess.destination.host();
-                let ips = resolver
-                    .resolve_all(host.as_str(), false)
-                    .map_err(map_io_error)
-                    .await?;
-                if ips.is_empty() {
-                    let ip = resolver
-                        .resolve(host.as_str(), false)
+                let dns_result: std::io::Result<Vec<std::net::SocketAddr>> = async {
+                    let ips = resolver
+                        .resolve_all(host.as_str(), false)
                         .map_err(map_io_error)
-                        .await?
-                        .ok_or_else(|| std::io::Error::other("no dns result"))?;
-                    vec![std::net::SocketAddr::new(ip, port)]
-                } else {
-                    ips.into_iter()
-                        .map(|ip| std::net::SocketAddr::new(ip, port))
-                        .collect()
+                        .await?;
+                    if ips.is_empty() {
+                        let ip = resolver
+                            .resolve(host.as_str(), false)
+                            .map_err(map_io_error)
+                            .await?
+                            .ok_or_else(|| std::io::Error::other("no dns result"))?;
+                        Ok(vec![std::net::SocketAddr::new(ip, port)])
+                    } else {
+                        Ok(ips
+                            .into_iter()
+                            .map(|ip| std::net::SocketAddr::new(ip, port))
+                            .collect())
+                    }
                 }
+                .await;
+                sess.connect_diagnostics.record(
+                    ConnectStageName::DestinationDns,
+                    dns_started,
+                    &dns_result
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|err| std::io::Error::other(err.to_string())),
+                );
+                dns_result?
             };
 
-        let s =
+        let tcp_started = std::time::Instant::now();
+        let tcp_result =
             new_tcp_stream_happy_eyeballs(&addrs, sess.iface.as_ref(), sess.so_mark)
-                .await?;
+                .await;
+        sess.connect_diagnostics.record(
+            ConnectStageName::TcpConnect,
+            tcp_started,
+            &tcp_result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|err| std::io::Error::other(err.to_string())),
+        );
+        let s = tcp_result?;
 
         Ok(Connected::new(Box::new(s), self.name()))
     }
@@ -105,7 +129,11 @@ impl OutboundHandler for Handler {
         // without EAFNOSUPPORT.
         let udp = new_dual_stack_udp_socket(sess.iface.as_ref(), sess.so_mark)?;
         Ok(Connected::new(
-            Box::new(PacketDatagram::new(DirectUdpIo::new(udp, resolver))),
+            Box::new(PacketDatagram::new(DirectUdpIo::with_diagnostics(
+                udp,
+                resolver,
+                sess.connect_diagnostics.clone(),
+            ))),
             self.name(),
         ))
     }

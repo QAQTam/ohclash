@@ -12,7 +12,7 @@ use crate::{
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream, transport::TransportLayer,
     },
-    session::{Session, SocksAddr},
+    session::{ConnectStageName, Session, SocksAddr},
 };
 
 use super::{
@@ -290,7 +290,20 @@ impl OutboundHandler for Handler {
                 self.connect_stream_with_connector(sess, resolver, dialer)
                     .await
             }
-            None => self.open_pooled(sess, &sess.destination, resolver).await,
+            None => {
+                let handshake_started = std::time::Instant::now();
+                let result =
+                    self.open_pooled(sess, &sess.destination, resolver).await;
+                sess.connect_diagnostics.record(
+                    ConnectStageName::ProxyHandshake,
+                    handshake_started,
+                    &result
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|err| io::Error::other(err.to_string())),
+                );
+                result
+            }
         }
     }
 
@@ -320,8 +333,19 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedStream> {
-        self.open_with_connector(sess, &sess.destination, resolver, connector)
-            .await
+        let handshake_started = std::time::Instant::now();
+        let handshake_result = self
+            .open_with_connector(sess, &sess.destination, resolver, connector)
+            .await;
+        sess.connect_diagnostics.record(
+            ConnectStageName::ProxyHandshake,
+            handshake_started,
+            &handshake_result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|err| io::Error::other(err.to_string())),
+        );
+        handshake_result
     }
 
     async fn connect_datagram_with_connector(

@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { useMutation } from '@tanstack/react-query';
-import { closeAllConnections, closeConnection, getWsUrl } from '../lib/api';
+import { useMutation, useQuery } from '@tanstack/react-query';
+import { closeAllConnections, closeConnection, getConnectionDiagnostic, getWsUrl } from '../lib/api';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { X, Trash2, Search, ArrowUp, ArrowDown, ArrowUpDown, Activity } from 'lucide-react';
-import type { ConnectionsData, Connection } from '../lib/api';
+import type { ConnectionsData, Connection, ConnectStage, ConnectionDiagnostic } from '../lib/api';
 import { useI18n, type TranslateFn } from '../i18n';
 
 function formatBytes(bytes: number): string {
@@ -22,10 +22,16 @@ function formatDuration(start: string, t: TranslateFn): string {
 type SortKey = 'host' | 'asn' | 'network' | 'rule' | 'chain' | 'upload' | 'download' | 'duration';
 type SortDir = 'asc' | 'desc';
 
+type ConnectionRow = Connection & {
+  status: 'active' | 'closed' | 'failed';
+  diagnosticDurationMs: number;
+  error?: string;
+};
+
 // Numeric columns sort biggest-first on the first click; text columns A→Z.
 const NUMERIC_SORT_KEYS: SortKey[] = ['upload', 'download', 'duration'];
 
-function sortValue(conn: Connection, key: SortKey): string | number {
+function sortValue(conn: ConnectionRow, key: SortKey): string | number {
   switch (key) {
     case 'host': return (conn.metadata.host || conn.metadata.destinationIP || '').toLowerCase();
     case 'asn': return (conn.metadata.asn || '').toLowerCase();
@@ -34,7 +40,17 @@ function sortValue(conn: Connection, key: SortKey): string | number {
     case 'chain': return (conn.chains?.join(' → ') || '').toLowerCase();
     case 'upload': return conn.upload;
     case 'download': return conn.download;
-    case 'duration': return -new Date(conn.start).getTime();
+    case 'duration': return conn.status === 'active'
+      ? Date.now() - new Date(conn.start).getTime()
+      : conn.diagnosticDurationMs;
+  }
+}
+
+function statusLabel(status: ConnectionRow['status'], t: TranslateFn): string {
+  switch (status) {
+    case 'active': return t('connections.statusActive');
+    case 'closed': return t('connections.statusClosed');
+    case 'failed': return t('connections.statusFailed');
   }
 }
 
@@ -45,6 +61,57 @@ function IconBadge({ bg, children }: { bg: string; children: React.ReactNode }) 
       style={{ background: bg }}
     >
       {children}
+    </div>
+  );
+}
+
+function TraceStages({ stages }: { stages: ConnectStage[] }) {
+  if (stages.length === 0) return <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>No timing data</span>;
+  return (
+    <ol className="space-y-1.5">
+      {stages.map((stage, index) => (
+        <li key={`${stage.name}-${index}`} className="flex flex-wrap items-center gap-x-2 text-xs">
+          <span className="font-mono" style={{ color: stage.outcome === 'failure' ? '#ff3b30' : 'var(--color-text-primary)' }}>
+            {stage.name.replaceAll('_', ' ')}
+          </span>
+          <span className="font-mono" style={{ color: 'var(--color-text-secondary)' }}>{stage.durationMs.toFixed(2)} ms</span>
+          <span style={{ color: 'var(--color-text-tertiary)' }}>+{stage.offsetMs.toFixed(2)} ms</span>
+          {stage.error && <span className="basis-full break-all" style={{ color: '#ff3b30' }}>{stage.error}</span>}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function ConnectionTimeline({ id, status }: { id: string; status: ConnectionRow['status'] }) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const diagnostic = useQuery({
+    queryKey: ['connection-diagnostic', id, status],
+    queryFn: () => getConnectionDiagnostic(id),
+    enabled: expanded,
+    retry: false,
+    staleTime: 30_000,
+  });
+
+  return (
+    <div className="mt-2">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((value) => !value)}
+        className="cursor-pointer text-[11px]"
+        style={{ color: 'var(--color-text-secondary)' }}
+      >{expanded ? t('connections.hideTimeline') : t('connections.connectionTimeline')}</button>
+      {expanded && (
+        <div className="pt-2">
+          {diagnostic.isPending
+            ? <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>{t('connections.loadingTimeline')}</span>
+            : diagnostic.isError
+              ? <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>{t('connections.timelineLoadError')}</span>
+              : <TraceStages stages={diagnostic.data.stages} />}
+        </div>
+      )}
     </div>
   );
 }
@@ -69,11 +136,58 @@ export function Connections() {
   const wsUrl = getWsUrl('/ws/connections');
   const { lastMessage } = useWebSocket<ConnectionsData>(wsUrl);
 
-  const connections = lastMessage?.connections ?? [];
+  const activeConnections = lastMessage?.connections ?? [];
   const downloadTotal = lastMessage?.downloadTotal ?? 0;
   const uploadTotal = lastMessage?.uploadTotal ?? 0;
+  const connections: ConnectionRow[] = [
+    ...activeConnections.map((conn): ConnectionRow => ({
+      ...conn,
+      status: 'active',
+      diagnosticDurationMs: 0,
+    })),
+    ...(lastMessage?.recentClosed ?? []).map((entry: ConnectionDiagnostic): ConnectionRow => ({
+      id: entry.id,
+      metadata: {
+        network: entry.network ?? 'TCP',
+        type: entry.inbound,
+        host: entry.host,
+        sourceIP: entry.source_ip ?? '',
+        sourcePort: '',
+        destinationPort: String(entry.destination_port ?? ''),
+        asn: entry.asn,
+      },
+      upload: entry.upload ?? 0,
+      download: entry.download ?? 0,
+      start: entry.closedAt ?? entry.start ?? entry.recordedAt ?? new Date().toISOString(),
+      chains: entry.chains ?? [],
+      rule: entry.rule ?? '',
+      rulePayload: entry.rulePayload ?? '',
+      status: 'closed',
+      diagnosticDurationMs: entry.connectDurationMs ?? 0,
+    })),
+    ...(lastMessage?.recentFailures ?? []).map((entry: ConnectionDiagnostic): ConnectionRow => ({
+      id: entry.id,
+      metadata: {
+        network: entry.network?.toUpperCase() ?? 'TCP',
+        type: entry.inbound,
+        host: entry.host,
+        sourceIP: entry.source?.split(':')[0] ?? '',
+        sourcePort: '',
+        destinationPort: '',
+      },
+      upload: 0,
+      download: 0,
+      start: entry.recordedAt ?? new Date().toISOString(),
+      chains: [],
+      rule: '',
+      rulePayload: '',
+      status: 'failed',
+      diagnosticDurationMs: entry.connectDurationMs ?? 0,
+      error: entry.error,
+    })),
+  ];
 
-  const filtered = connections.filter((conn: Connection) => {
+  const filtered = connections.filter((conn: ConnectionRow) => {
     const q = search.toLowerCase();
     return (
       !q ||
@@ -81,6 +195,7 @@ export function Connections() {
       conn.rule.toLowerCase().includes(q) ||
       conn.chains?.join(' ').toLowerCase().includes(q) ||
       (conn.metadata.asn || '').toLowerCase().includes(q)
+      || (conn.error || '').toLowerCase().includes(q)
     );
   });
 
@@ -93,7 +208,7 @@ export function Connections() {
           : String(av).localeCompare(String(bv));
         return sort.dir === 'asc' ? cmp : -cmp;
       })
-    : filtered;
+    : [...filtered].sort((a, b) => new Date(b.start).getTime() - new Date(a.start).getTime());
 
   let rows = sorted;
   if (frozenOrder) {
@@ -155,7 +270,7 @@ export function Connections() {
             bg: '#0071e3',
             id: 'activeConnections',
             label: t('connections.activeConnections'),
-            value: String(connections.length),
+            value: String(activeConnections.length),
           },
           {
             icon: <ArrowUp size={14} className="text-white" />,
@@ -245,11 +360,11 @@ export function Connections() {
             {rows.length === 0 ? (
               <tr>
                 <td colSpan={9} className="text-center py-10 text-[15px]" style={{ color: 'var(--color-text-tertiary)' }}>
-                  {t('connections.noActive')}
+                  {t('connections.noConnections')}
                 </td>
               </tr>
             ) : (
-              rows.map((conn: Connection) => (
+              rows.map((conn: ConnectionRow) => (
                 <tr
                   key={conn.id}
                   className="group transition-colors"
@@ -260,6 +375,15 @@ export function Connections() {
                       {conn.metadata.host || conn.metadata.destinationIP}
                       {conn.metadata.destinationPort && `:${conn.metadata.destinationPort}`}
                     </div>
+                    <span
+                      className="inline-flex mt-1 px-1.5 py-0.5 rounded text-[10px] font-medium"
+                      style={{
+                        color: conn.status === 'failed' ? '#ff3b30' : conn.status === 'active' ? '#0071e3' : '#8e8e93',
+                        background: conn.status === 'failed' ? 'rgba(255,59,48,0.1)' : conn.status === 'active' ? 'rgba(0,113,227,0.1)' : 'rgba(142,142,147,0.12)',
+                      }}
+                    >{statusLabel(conn.status, t)}</span>
+                    {conn.error && <div className="text-[11px] mt-1 break-all" style={{ color: '#ff3b30' }}>{conn.error}</div>}
+                    <ConnectionTimeline id={conn.id} status={conn.status} />
                     {conn.metadata.process && (
                       <div className="text-[11px] truncate" style={{ color: 'var(--color-text-tertiary)' }}>{conn.metadata.process}</div>
                     )}
@@ -278,16 +402,20 @@ export function Connections() {
                   </td>
                   <td className="px-4 py-3 text-right text-[13px] font-mono" style={{ color: '#0071e3' }}>{formatBytes(conn.upload)}</td>
                   <td className="px-4 py-3 text-right text-[13px] font-mono" style={{ color: '#34c759' }}>{formatBytes(conn.download)}</td>
-                  <td className="px-4 py-3 text-right text-[13px] font-mono" style={{ color: 'var(--color-text-tertiary)' }}>{formatDuration(conn.start, t)}</td>
+                  <td className="px-4 py-3 text-right text-[13px] font-mono" style={{ color: 'var(--color-text-tertiary)' }}>
+                    {conn.status === 'active'
+                      ? formatDuration(conn.start, t)
+                      : `${conn.diagnosticDurationMs.toFixed(2)} ms`}
+                  </td>
                   <td className="px-4 py-3">
-                    <button
+                    {conn.status === 'active' && <button
                       onClick={() => closeOneMutation.mutate(conn.id)}
                       aria-label={t('connections.closeConnectionTo', { target: conn.metadata.host || conn.id })}
                       className="p-1 rounded-lg opacity-0 group-hover:opacity-100 transition-opacity"
                       style={{ color: '#ff3b30' }}
                     >
                       <X size={13} />
-                    </button>
+                    </button>}
                   </td>
                 </tr>
               ))
