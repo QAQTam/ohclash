@@ -997,6 +997,7 @@ impl Manager {
                     r.clear_cache().await;
                 }
             }
+            release_allocator_memory();
         }
 
         // --- Existing-connection closure (Hard mode only, at configurable
@@ -1101,6 +1102,24 @@ impl Manager {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Prompts the system allocator to return idle freed pages to the OS.
+fn release_allocator_memory() {
+    #[cfg(target_vendor = "apple")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(
+                zone: *mut libc::c_void,
+                goal: libc::size_t,
+            ) -> libc::size_t;
+        }
+        // SAFETY: Passing NULL requests pressure relief across all default
+        // malloc zones; goal = 0 releases as much free memory as possible.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
         }
     }
 }
@@ -1313,5 +1332,30 @@ mod tests {
             u.download, 280,
             "download should be sum of both connections"
         );
+    }
+
+    #[tokio::test]
+    async fn check_memory_pressure_trims_closed_flows_and_updates_cache() {
+        let mgr = Manager::new();
+        // QEMU user mode reports every smaps Rss as 0.
+        if mgr.memory_usage() == 0 {
+            return;
+        }
+        let uuid = uuid::Uuid::from_u128(42);
+        let info = TrackerInfo {
+            uuid,
+            ..Default::default()
+        };
+        let (close, _closed) = tokio::sync::oneshot::channel();
+        mgr.track(Arc::new(info), close);
+        mgr.untrack(uuid);
+        assert_eq!(mgr.closed_flows_snapshot().len(), 1);
+
+        // Any live test process exceeds 1 byte, exercising cleanup + trim.
+        mgr.mem_limit_bytes.store(1, Ordering::Relaxed);
+        mgr.check_memory_pressure().await;
+
+        assert!(mgr.closed_flows_snapshot().is_empty());
+        assert!(mgr.mem_usage_cached.load(Ordering::Relaxed) > 0);
     }
 }

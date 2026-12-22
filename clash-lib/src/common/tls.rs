@@ -12,6 +12,13 @@ use super::tls_fingerprint::ClientFingerprint;
 pub static GLOBAL_ROOT_STORE: LazyLock<Arc<RootCertStore>> =
     LazyLock::new(global_root_store);
 
+static GLOBAL_PKI_VERIFIER: LazyLock<Arc<WebPkiServerVerifier>> =
+    LazyLock::new(|| {
+        WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
+            .build()
+            .expect("default WebPkiServerVerifier must build from GLOBAL_ROOT_STORE")
+    });
+
 fn global_root_store() -> Arc<RootCertStore> {
     let root_store = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
     Arc::new(root_store)
@@ -203,9 +210,7 @@ impl DefaultTlsVerifier {
             // A pin is worthless unless the server proves it has the key.
             skip: skip && fingerprint.is_none(),
             fingerprint,
-            pki: WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
-                .build()
-                .unwrap(),
+            pki: GLOBAL_PKI_VERIFIER.clone(),
         }
     }
 }
@@ -278,11 +283,7 @@ pub struct NoHostnameTlsVerifier(Arc<WebPkiServerVerifier>);
 
 impl NoHostnameTlsVerifier {
     pub fn new() -> Self {
-        Self(
-            WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
-                .build()
-                .unwrap(),
-        )
+        Self(GLOBAL_PKI_VERIFIER.clone())
     }
 }
 
