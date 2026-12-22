@@ -283,3 +283,29 @@ async fn rebind_and_exit_cancel_tcp_and_udp_sessions() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn stop_interrupts_pending_handler_creation() -> anyhow::Result<()> {
+    struct Waiting(CancellationToken);
+    impl HandlerFactory for Waiting {
+        type Handler = Probe;
+
+        async fn handler(&self) -> Probe {
+            let _guard = self.0.clone().drop_guard();
+            std::future::pending().await
+        }
+    }
+    let dropped = CancellationToken::new();
+    let stop = CancellationToken::new();
+    let mut runner = std::pin::pin!(forward(
+        || MemoryTun::new(mpsc::unbounded_channel().1),
+        Waiting(dropped.clone()),
+        Rebind(Arc::new(Notify::new())),
+        stop.clone(),
+    ));
+    assert!(futures::poll!(&mut runner).is_pending());
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(2), runner).await??;
+    assert!(dropped.is_cancelled());
+    Ok(())
+}

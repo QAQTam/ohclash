@@ -1,8 +1,8 @@
 use super::{
     datagram::handle_inbound_datagram,
     dns,
-    network_watch::NetworkWatch,
-    runner::{TunHost, TunRunner},
+    network_watch::{NetworkWatch, NetworkWatcher},
+    runner::TunRunner,
     stream::handle_inbound_stream,
 };
 use crate::{
@@ -18,7 +18,9 @@ use crate::{
     config::config::{TunConfig, TunDnsHijack},
     session::Network,
 };
-use oxi_tun::{HandlerFactory, TcpAction, TcpStream, TunHandler, UdpSocket};
+use oxi_tun::{
+    HandlerFactory, TcpAction, TcpStream, TunHandler, TunHost, UdpSocket,
+};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tracing::debug;
@@ -54,19 +56,20 @@ impl TunRunner {
 }
 
 impl TunHost for ClashHost {
+    type Network = NetworkWatcher;
     type Registration = ReceivingTun;
 
     fn register(&self, index: u32) -> ReceivingTun {
         ReceivingTun::register(index)
     }
 
-    fn bindings(&self) -> NetworkWatch {
-        NetworkWatch::new(
+    fn network_changes(&self) -> Self::Network {
+        NetworkWatcher::start(NetworkWatch::new(
             self.interface.clone(),
             self.dispatcher.default_interface().clone(),
             self.selection.clone(),
             self.resolver.clone(),
-        )
+        ))
     }
 }
 
