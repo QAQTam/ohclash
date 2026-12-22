@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tracing::{debug, error, instrument, trace};
 
@@ -156,49 +156,16 @@ pub const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(200);
 /// IPv6 and IPv4 addresses are interleaved, starting with IPv6:
 /// `[v6_0, v4_0, v6_1, v4_1, ...]`
 pub fn sort_addrs_happy_eyeballs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
-    let mut v6 = Vec::new();
-    let mut v4 = Vec::new();
-
-    for &addr in addrs {
-        if addr.is_ipv6() {
-            v6.push(addr);
-        } else {
-            v4.push(addr);
-        }
-    }
-
-    if v6.is_empty() {
-        return v4;
-    }
-    if v4.is_empty() {
-        return v6;
-    }
-
-    let mut result = Vec::with_capacity(addrs.len());
-    let mut v6_iter = v6.into_iter();
-    let mut v4_iter = v4.into_iter();
-
+    let (v6, v4): (Vec<SocketAddr>, Vec<_>) =
+        addrs.iter().partition(|a| a.is_ipv6());
+    let (mut v6, mut v4) = (v6.into_iter(), v4.into_iter());
+    let mut sorted = Vec::with_capacity(addrs.len());
     loop {
-        match (v6_iter.next(), v4_iter.next()) {
-            (Some(a6), Some(a4)) => {
-                result.push(a6);
-                result.push(a4);
-            }
-            (Some(a6), None) => {
-                result.push(a6);
-                result.extend(v6_iter);
-                break;
-            }
-            (None, Some(a4)) => {
-                result.push(a4);
-                result.extend(v4_iter);
-                break;
-            }
-            (None, None) => break,
+        match (v6.next(), v4.next()) {
+            (None, None) => return sorted,
+            (a6, a4) => sorted.extend(a6.into_iter().chain(a4)),
         }
     }
-
-    result
 }
 
 /// Connects to one of the candidate endpoints using Happy Eyeballs v2 (RFC
@@ -218,86 +185,41 @@ pub async fn new_tcp_stream_happy_eyeballs(
     if endpoints.is_empty() {
         return Err(std::io::Error::other("no destination address provided"));
     }
-    if endpoints.len() == 1 {
-        return new_tcp_stream(endpoints[0], iface, so_mark).await;
-    }
+    let dial = |addr: SocketAddr| {
+        let iface = iface.cloned();
+        async move { (new_tcp_stream(addr, iface.as_ref(), so_mark).await, addr) }
+    };
 
-    async fn connect_candidate(
-        addr: SocketAddr,
-        iface: Option<OutboundInterface>,
-        so_mark: Option<SocketMark>,
-    ) -> (std::io::Result<TcpStream>, SocketAddr) {
-        let res = new_tcp_stream(addr, iface.as_ref(), so_mark).await;
-        (res, addr)
-    }
-
-    let sorted = sort_addrs_happy_eyeballs(endpoints);
-    let mut candidate_idx = 0;
+    let mut candidates = sort_addrs_happy_eyeballs(endpoints).into_iter();
     let mut in_flight = FuturesUnordered::new();
     let mut last_error = None;
-
-    // Start dialing the first candidate immediately
-    let first_addr = sorted[candidate_idx];
-    candidate_idx += 1;
-    in_flight.push(connect_candidate(first_addr, iface.cloned(), so_mark));
-
-    let mut delay_timer = Some(Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)));
+    let delay = tokio::time::sleep(HAPPY_EYEBALLS_DELAY);
+    tokio::pin!(delay);
 
     loop {
+        // Nothing left racing: dial the next candidate without waiting
+        // (RFC 8305 Section 5.2).
+        if in_flight.is_empty() {
+            let Some(addr) = candidates.next() else { break };
+            in_flight.push(dial(addr));
+            delay.as_mut().reset(Instant::now() + HAPPY_EYEBALLS_DELAY);
+        }
         tokio::select! {
-            res = in_flight.next() => {
-                match res {
-                    Some((Ok(stream), addr)) => {
-                        trace!(addr = %addr, "happy eyeballs: connection established");
-                        return Ok(stream);
-                    }
-                    Some((Err(err), addr)) => {
-                        trace!(addr = %addr, error = %err, "happy eyeballs: connection attempt failed");
-                        last_error = Some(err);
-                        // If no other connections are currently in flight and more candidates remain,
-                        // start the next candidate immediately (RFC 8305 Section 5.2)
-                        if in_flight.is_empty() && candidate_idx < sorted.len() {
-                            let next_addr = sorted[candidate_idx];
-                            candidate_idx += 1;
-                            in_flight.push(connect_candidate(
-                                next_addr,
-                                iface.cloned(),
-                                so_mark,
-                            ));
-                            delay_timer = if candidate_idx < sorted.len() {
-                                Some(Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)))
-                            } else {
-                                None
-                            };
-                        }
-                    }
-                    None => {
-                        if candidate_idx >= sorted.len() {
-                            break;
-                        }
-                    }
+            Some((res, addr)) = in_flight.next() => match res {
+                Ok(stream) => {
+                    trace!(%addr, "happy eyeballs: connection established");
+                    return Ok(stream);
                 }
-            }
-
-            _ = async {
-                if let Some(ref mut timer) = delay_timer {
-                    timer.as_mut().await
-                } else {
-                    futures::future::pending::<()>().await
+                Err(err) => {
+                    trace!(%addr, error = %err, "happy eyeballs: connection attempt failed");
+                    last_error = Some(err);
                 }
-            }, if delay_timer.is_some() && candidate_idx < sorted.len() => {
-                let next_addr = sorted[candidate_idx];
-                candidate_idx += 1;
-                in_flight.push(connect_candidate(
-                    next_addr,
-                    iface.cloned(),
-                    so_mark,
-                ));
-                delay_timer = if candidate_idx < sorted.len() {
-                    Some(Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)))
-                } else {
-                    None
-                };
+            },
+            () = &mut delay, if candidates.len() > 0 => {
+                if let Some(addr) = candidates.next() {
+                    in_flight.push(dial(addr));
+                }
+                delay.as_mut().reset(Instant::now() + HAPPY_EYEBALLS_DELAY);
             }
         }
     }
@@ -306,55 +228,56 @@ pub async fn new_tcp_stream_happy_eyeballs(
         .unwrap_or_else(|| std::io::Error::other("all connection attempts failed")))
 }
 
-/// Synchronous core of [`new_udp_socket`], for callers that cannot await
+/// Synchronous core of [`new_udp_socket`], for callers that need a std
+/// socket.
+///
+/// The family follows `family_hint`, then `src`. With neither, the socket is
+/// dual-stack so one socket can send to both families (e.g. DIRECT, where
+/// one socket serves every destination of a client).
 pub fn new_udp_socket_blocking(
     src: Option<SocketAddr>,
     iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
     family_hint: Option<std::net::SocketAddr>,
 ) -> std::io::Result<std::net::UdpSocket> {
-    // Determine the socket family based on the source address or interface
-    // logic:
-    // - If family_hint is provided, use it.
-    // - Use the explicit source family on Windows and Android, or IPv6 for an
-    //   IPv6 source.
-    // - If iface is provided and is IPv6, use IPv6.
-    // - Otherwise, default to IPv4.
-    let (socket, family) = match (family_hint, src, iface) {
-        (Some(family_hint), ..) => {
-            let domain = socket2::Domain::for_address(family_hint);
+    let bind_iface =
+        binding_for(iface, family_hint, socket2::Protocol::UDP, so_mark);
+    let want_v6 = !cfg!(any(windows, target_vendor = "apple"))
+        || bind_iface.is_none_or(|i| i.addr_v6.is_some() || i.addr_v4.is_none());
+    let (socket, family) = match (family_hint, src) {
+        (Some(hint), _) => {
+            let domain = socket2::Domain::for_address(hint);
             (
                 socket2::Socket::new(domain, socket2::Type::DGRAM, None)?,
                 domain,
             )
         }
-        (None, Some(src), _)
-            if src.is_ipv6() || cfg!(any(windows, target_os = "android")) =>
-        {
-            (
-                try_create_dualstack_socket(src, socket2::Type::DGRAM)?.0,
-                socket2::Domain::for_address(src),
-            )
-        }
-        // Dual-stack: the destination may still be IPv4, and Windows makes
-        // IPv6 sockets IPv6-only by default.
-        (None, _, Some(iface)) if iface.addr_v6.is_some() => (
+        (None, Some(src)) => (
+            try_create_dualstack_socket(src, socket2::Type::DGRAM)?.0,
+            socket2::Domain::for_address(src),
+        ),
+        // The destination is unknown: go dual-stack, unless the interface
+        // has only IPv4 and binding is per family (Windows rejects IPv6 on
+        // it). Linux binds by device, keeping link-local IPv6 reachable.
+        (None, None) => match want_v6.then(|| {
             try_create_dualstack_socket(
                 (Ipv6Addr::UNSPECIFIED, 0).into(),
                 socket2::Type::DGRAM,
-            )?
-            .0,
-            socket2::Domain::IPV6,
-        ),
-        _ => (
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?,
-            socket2::Domain::IPV4,
-        ),
+            )
+        }) {
+            Some(Ok((socket, true))) => (socket, socket2::Domain::IPV6),
+            _ => (
+                socket2::Socket::new(
+                    socket2::Domain::IPV4,
+                    socket2::Type::DGRAM,
+                    None,
+                )?,
+                socket2::Domain::IPV4,
+            ),
+        },
     };
     debug!("created udp socket");
 
-    let bind_iface =
-        binding_for(iface, family_hint, socket2::Protocol::UDP, so_mark);
     if let Some(iface) = bind_iface {
         must_bind_socket_on_interface(&socket, iface, family).inspect_err(
             |error| {
@@ -363,22 +286,17 @@ pub fn new_udp_socket_blocking(
         )?;
     }
 
-    // Winsock interface options do not assign a local port. QUIC needs a
-    // usable local address even when no specific source was requested.
-    #[cfg(windows)]
-    let bind_addr = Some(src.unwrap_or_else(|| {
+    // Interface options do not assign a local port; Windows sendto and QUIC
+    // need one.
+    let addr = src.unwrap_or_else(|| {
         if family == socket2::Domain::IPV6 {
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         } else {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         }
-    }));
-    #[cfg(not(windows))]
-    let bind_addr = src.filter(|_| bind_iface.is_none());
-    if let Some(addr) = bind_addr {
-        socket.bind(&addr.into())?;
-        trace!(?addr, "udp socket bound: {socket:?}");
-    }
+    });
+    socket.bind(&addr.into())?;
+    trace!(?addr, "udp socket bound: {socket:?}");
 
     if let Some(mark) = so_mark {
         mark.apply_to(&socket)?;
@@ -395,9 +313,7 @@ pub async fn new_udp_socket(
     src: Option<SocketAddr>,
     iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
-    // Optional family hint for the socket.
-    // If not provided, the family will be determined based on the source
-    // address or interface.
+    // The destination, if known: it picks the family and the interface.
     family_hint: Option<std::net::SocketAddr>,
 ) -> std::io::Result<UdpSocket> {
     let std_socket = new_udp_socket_blocking(src, iface, so_mark, family_hint)?;
@@ -437,55 +353,6 @@ pub fn try_create_dualstack_socket(
         }
     };
     Ok((socket, dualstack))
-}
-
-/// Create a dual-stack UDP socket bound to `[::]`, falling back to an IPv4
-/// socket bound to `0.0.0.0` if IPv6 is unavailable (either host-wide or on
-/// `iface`). The resulting socket can send to both IPv4 and IPv6 destinations
-/// without EAFNOSUPPORT, which is required when one outbound socket is reused
-/// across destinations with different address families (e.g. in the DIRECT
-/// handler).
-pub fn new_dual_stack_udp_socket(
-    iface: Option<&OutboundInterface>,
-    so_mark: Option<SocketMark>,
-) -> std::io::Result<UdpSocket> {
-    let dual_stack = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
-    let ipv4_only = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
-
-    // An IPv4-only interface rejects binding IPv6 by family (WSAEINVAL on
-    // Windows with TCP/IPv6 disabled). Elsewhere binding ignores the family
-    // or does not happen, so keep dual-stack for link-local IPv6.
-    let want_v6 = !cfg!(any(windows, target_vendor = "apple"))
-        || iface.is_none_or(|i| i.addr_v6.is_some() || i.addr_v4.is_none());
-    let (socket, bind_addr) = match want_v6
-        .then(|| try_create_dualstack_socket(dual_stack, socket2::Type::DGRAM))
-    {
-        Some(Ok((s, true))) => (s, dual_stack),
-        _ => (
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?,
-            ipv4_only,
-        ),
-    };
-
-    if let Some(iface) = iface {
-        let family = socket2::Domain::for_address(bind_addr);
-        must_bind_socket_on_interface(&socket, iface, family).inspect_err(|x| {
-            error!("failed to bind socket to interface: {}", x);
-        })?;
-    }
-    // must_bind_socket_on_interface only sets a socket option (SO_BINDTODEVICE
-    // / IP_BOUND_IF / IPV6_UNICAST_IF); it does not assign a local port.
-    // Always bind explicitly so the socket has a valid local address on all
-    // platforms — required on Windows to avoid WSAEINVAL (10022) from sendto.
-    socket.bind(&bind_addr.into())?;
-
-    if let Some(mark) = so_mark {
-        mark.apply_to(&socket)?;
-    }
-
-    socket.set_broadcast(true)?;
-    socket.set_nonblocking(true)?;
-    UdpSocket::from_std(socket.into())
 }
 
 pub fn try_create_dualstack_tcplistener(
@@ -691,136 +558,71 @@ mod tests {
         ))
     }
 
-    // Regression test for https://github.com/oxi-proxy/clash-rs/issues/1399.
-    //
-    // new_dual_stack_udp_socket must call bind() even when `iface` is provided.
-    // Before the fix, the iface branch skipped bind() so the socket was
-    // "unbound"; sendto with an IPv4-mapped destination then returned
-    // WSAEINVAL (os error 10022) on Windows.
-
-    /// Without an iface: socket is bound and IPv4-mapped round-trip works.
-    #[tokio::test]
-    async fn test_dual_stack_no_iface_is_bound_and_sends_ipv4_mapped() {
-        let sock = new_dual_stack_udp_socket(None, None)
-            .expect("failed to create dual-stack socket");
-
-        let local = sock.local_addr().expect("local_addr failed");
-        assert_ne!(local.port(), 0, "socket must have a non-zero local port");
-
-        // Only exercise IPv4-mapped sendto when we actually got a dual-stack
-        // (IPv6) socket; on hosts without IPv6 the fallback is an IPv4 socket.
-        if !local.is_ipv6() {
-            return;
-        }
-
-        let echo = UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("bind echo server");
-        let echo_port = echo.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 64];
-            if let Ok((n, peer)) = echo.recv_from(&mut buf).await {
-                let _ = echo.send_to(&buf[..n], peer).await;
-            }
-        });
-
-        let dst = SocketAddr::V6(SocketAddrV6::new(
+    /// Sends to an IPv4 peer through an IPv4-mapped address.
+    async fn reaches_ipv4_mapped(socket: &UdpSocket) -> io::Result<()> {
+        let peer = UdpSocket::bind("127.0.0.1:0").await?;
+        let mapped = SocketAddr::V6(SocketAddrV6::new(
             Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
-            echo_port,
+            peer.local_addr()?.port(),
             0,
             0,
         ));
-        sock.send_to(b"ping", dst).await.expect("send_to failed");
-
-        let mut buf = vec![0u8; 64];
+        socket.send_to(b"ping", mapped).await?;
+        let mut buf = [0; 4];
         let (n, _) =
-            tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
-                .await
-                .expect("timed out")
-                .expect("recv_from failed");
+            timeout(Duration::from_secs(2), peer.recv_from(&mut buf)).await??;
         assert_eq!(&buf[..n], b"ping");
+        Ok(())
     }
 
-    /// With an iface (loopback): socket must still be bound after
-    /// must_bind_socket_on_interface so that sendto does not return WSAEINVAL.
-    ///
-    /// Skipped on Linux when SO_BINDTODEVICE requires elevated privileges.
+    /// Without a source or family hint the socket is dual-stack and bound
+    /// (https://github.com/oxi-proxy/clash-rs/issues/1399: Windows sendto
+    /// fails with WSAEINVAL on an unbound socket).
     #[tokio::test]
-    async fn test_dual_stack_with_iface_is_bound() {
+    async fn unhinted_udp_socket_is_bound_and_dual_stack() -> io::Result<()> {
+        let socket = new_udp_socket(None, None, None, None).await?;
+        let local = socket.local_addr()?;
+        assert_ne!(local.port(), 0);
+        // Hosts without IPv6 fall back to IPv4.
+        if local.is_ipv6() {
+            reaches_ipv4_mapped(&socket).await?;
+        }
+        Ok(())
+    }
+
+    /// Without a family hint, a socket for an interface with IPv6 is bound
+    /// and still reaches IPv4 destinations.
+    #[tokio::test]
+    async fn unhinted_udp_socket_on_dual_stack_interface_reaches_ipv4()
+    -> io::Result<()> {
         let Some(iface) = find_loopback_iface() else {
-            eprintln!("skipping: loopback interface not found");
-            return;
+            return Ok(());
         };
-
-        let result = new_dual_stack_udp_socket(Some(&iface), None);
-
-        // On Linux, SO_BINDTODEVICE requires CAP_NET_RAW; skip gracefully.
+        let result = new_udp_socket(None, Some(&iface), None, None).await;
+        // SO_BINDTODEVICE needs CAP_NET_RAW.
         #[cfg(target_os = "linux")]
         if result.is_err() {
-            eprintln!("skipping: SO_BINDTODEVICE requires elevated privileges");
-            return;
+            return Ok(());
         }
-
-        let sock = result.expect("failed to create dual-stack socket with iface");
-        let local = sock.local_addr().expect("local_addr failed");
-        assert_ne!(
-            local.port(),
-            0,
-            "socket must have a non-zero local port even when iface is set"
-        );
+        let socket = result?;
+        assert_ne!(socket.local_addr()?.port(), 0);
+        reaches_ipv4_mapped(&socket).await
     }
 
     /// An IPv4-only interface gets an IPv4 socket: binding IPv6 to it fails
     /// with WSAEINVAL on Windows adapters with TCP/IPv6 disabled.
     #[cfg(any(windows, target_vendor = "apple"))]
     #[tokio::test]
-    async fn dual_stack_socket_on_ipv4_only_interface_is_ipv4() -> io::Result<()> {
+    async fn unhinted_udp_socket_on_ipv4_only_interface_is_ipv4() -> io::Result<()> {
         let Some(OutboundInterface::Explicit(mut info)) = find_loopback_iface()
         else {
             return Ok(());
         };
         info.addr_v6 = None;
-        let socket = new_dual_stack_udp_socket(
-            Some(&OutboundInterface::Explicit(info)),
-            None,
-        )?;
+        let iface = OutboundInterface::Explicit(info);
+        let socket = new_udp_socket(None, Some(&iface), None, None).await?;
         assert!(socket.local_addr()?.is_ipv4());
         Ok(())
-    }
-
-    /// Without a family hint, a socket for an interface with IPv6 still
-    /// reaches IPv4 destinations.
-    #[tokio::test]
-    async fn unhinted_udp_socket_on_dual_stack_interface_reaches_ipv4() {
-        let Some(iface) = find_loopback_iface() else {
-            eprintln!("skipping: loopback interface not found");
-            return;
-        };
-        let result = new_udp_socket(None, Some(&iface), None, None).await;
-        #[cfg(target_os = "linux")]
-        if result.is_err() {
-            eprintln!("skipping: SO_BINDTODEVICE requires elevated privileges");
-            return;
-        }
-        let socket = result.expect("failed to create the socket");
-        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mapped = SocketAddr::V6(SocketAddrV6::new(
-            Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
-            peer.local_addr().unwrap().port(),
-            0,
-            0,
-        ));
-        socket
-            .send_to(b"ping", mapped)
-            .await
-            .expect("send_to failed");
-        let mut buf = [0; 4];
-        let (n, _) =
-            tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
-                .await
-                .expect("timed out")
-                .unwrap();
-        assert_eq!(&buf[..n], b"ping");
     }
 
     #[cfg(windows)]

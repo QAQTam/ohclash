@@ -9,7 +9,7 @@ use crate::{
         Connected, ConnectedDatagram, ConnectedStream, OutboundHandler,
         datagram::PacketDatagram,
         direct::datagram::DirectUdpIo,
-        utils::{new_dual_stack_udp_socket, new_tcp_stream_happy_eyeballs},
+        utils::{new_tcp_stream_happy_eyeballs, new_udp_socket},
     },
     session::{ConnectStageName, Session},
 };
@@ -127,7 +127,8 @@ impl OutboundHandler for Handler {
         // client (keyed by src_addr only in the dispatcher). Use a dual-stack
         // socket so one socket can send to both IPv4 and IPv6 destinations
         // without EAFNOSUPPORT.
-        let udp = new_dual_stack_udp_socket(sess.iface.as_ref(), sess.so_mark)?;
+        let udp =
+            new_udp_socket(None, sess.iface.as_ref(), sess.so_mark, None).await?;
         Ok(Connected::new(
             Box::new(PacketDatagram::new(DirectUdpIo::with_diagnostics(
                 udp,
@@ -226,7 +227,7 @@ mod tests {
     }
 
     /// Full round-trip through Handler::connect_datagram →
-    /// new_dual_stack_udp_socket → IPv4 echo server.  This exercises the
+    /// new_udp_socket → IPv4 echo server.  This exercises the
     /// real socket-creation path (the source of the Windows WSAEINVAL
     /// regression in #1399).
     #[tokio::test]
