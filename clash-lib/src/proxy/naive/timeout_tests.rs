@@ -8,6 +8,11 @@ use futures::{SinkExt, StreamExt};
 use std::{future::poll_fn, time::Instant};
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
 
+/// Generous enough for the TLS and HTTP/2 handshakes under QEMU emulation.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Slack on top of `REQUEST_TIMEOUT` before a test gives up waiting.
+const SLACK: Duration = Duration::from_secs(2);
+
 #[test]
 #[cfg_attr(
     not(all(feature = "naive-static", not(feature = "naive-dynamic"))),
@@ -54,7 +59,7 @@ async fn fixture_for(
     let config: OutboundNaive = serde_json::from_value(serde_json::json!({
         "name":"timeout-test", "server":server, "port":port,
         "username":"fixture", "password":"fixture", "ca-cert":cert.pem(),
-        "request-timeout":1000, "udp":true,
+        "request-timeout":REQUEST_TIMEOUT.as_millis() as u64, "udp":true,
         "cronet-lib-path":cronet_lib
     }))?;
     Ok((listener, Arc::new(tls).into(), Handler::try_from(config)?))
@@ -95,7 +100,7 @@ async fn check_timeout(udp: bool) -> Result<()> {
             datagram.send(Default::default()).await?;
             // Keep the association alive until the handshake timeout closes it.
             ensure!(
-                timeout(Duration::from_secs(3), datagram.next())
+                timeout(REQUEST_TIMEOUT + SLACK, datagram.next())
                     .await?
                     .is_none()
             );
@@ -109,7 +114,7 @@ async fn check_timeout(udp: bool) -> Result<()> {
         anyhow::Ok(())
     };
     let (dial, started) =
-        tokio::join!(dial, timeout(Duration::from_secs(3), received));
+        tokio::join!(dial, timeout(REQUEST_TIMEOUT + SLACK, received));
     dial?;
     started.context("server did not receive CONNECT")??;
     let timed_out = Instant::now();
@@ -146,7 +151,7 @@ async fn established_udp_survives_request_timeout() -> Result<()> {
         .await?
         .io;
     datagram.send(Default::default()).await?;
-    timeout(Duration::from_secs(5), async {
+    timeout(REQUEST_TIMEOUT * 2 + SLACK, async {
         let (socket, _) = listener.accept().await?;
         let mut connection = h2::server::handshake(tls.accept(socket).await?).await?;
         let (request, mut response) = connection.accept().await.context("missing UDP CONNECT")??;
@@ -205,7 +210,7 @@ async fn failed_dials_refresh_the_proxy_address_for_new_connections() -> Result<
                     .io;
                 association.send(Default::default()).await?;
                 ensure!(
-                    timeout(Duration::from_secs(5), association.next())
+                    timeout(REQUEST_TIMEOUT + SLACK, association.next())
                         .await?
                         .is_none()
                 );

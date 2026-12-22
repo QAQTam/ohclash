@@ -94,6 +94,8 @@ const ZERO_BLOCK: [u8; 1024] = [0; 1024];
 thread_local! {
     // A worker keeps at most one spare of any pooled size, always zeroed. A
     // pending writer always owns its bytes.
+    // Already const: the lint misfires on targets without native TLS (Android).
+    #[allow(clippy::missing_const_for_thread_local)]
     static SPARE: std::cell::Cell<Option<Box<[u8]>>> = const { std::cell::Cell::new(None) };
 }
 

@@ -217,15 +217,22 @@ mod tests {
             net::{TcpListener, UdpSocket},
         };
 
-        // Windows reserves some UDP ports, so the same one may not be free.
-        let mut attempts_left = 10;
+        // Windows reserves port ranges per protocol, and its ephemeral TCP
+        // ports are near-sequential, so pick random ports below that range.
+        let mut attempts_left = 50;
         let (tcp, addr, udp) = loop {
-            let tcp = TcpListener::bind(("127.0.0.1", 0)).await?;
-            let addr = tcp.local_addr()?;
-            match UdpSocket::bind(addr).await {
-                Ok(udp) => break (tcp, addr, udp),
+            let addr: std::net::SocketAddr =
+                ([127, 0, 0, 1], rand::random_range(20000..40000)).into();
+            let bound = async {
+                anyhow::Ok((
+                    TcpListener::bind(addr).await?,
+                    UdpSocket::bind(addr).await?,
+                ))
+            };
+            match bound.await {
+                Ok((tcp, udp)) => break (tcp, addr, udp),
                 Err(_) if attempts_left > 0 => attempts_left -= 1,
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             }
         };
         tokio::spawn(async move {

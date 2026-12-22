@@ -11,6 +11,7 @@
 # No IP_BOUND_IF or IPV6_BOUND_IF.
 ^proxy::utils::socket_helpers::tests::test_dual_stack_with_iface_is_bound$
 ^proxy::utils::socket_helpers::tests::unhinted_udp_socket_on_dual_stack_interface_reaches_ipv4$
+^app::dispatcher::dispatcher_impl::tests::udp_flows_on_different_interfaces_get_separate_sockets$
 
 # A TCP half-close does not reach the peer.
 ^proxy::plugin::tests::tcp_half_close_

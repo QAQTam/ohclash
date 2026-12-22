@@ -429,6 +429,7 @@ impl Dispatcher {
                     outbound_name: route.outbound_name.clone(),
                     src_addr: packet.src_addr.clone().must_into_socket_addr(),
                     destination: None,
+                    iface: route.sess.iface.as_ref().map(|iface| iface.index),
                 };
                 let handlers =
                     UdpSessionHandlers::new(&handlers_in_use(&handler).await);
@@ -1308,6 +1309,9 @@ struct OutboundHandleKey {
     /// Set when the outbound's associations reach a single destination, so
     /// each destination gets its own.
     destination: Option<SocksAddr>,
+    /// Index of the interface the outbound socket is bound to. Flows routed
+    /// through different interfaces must not share a socket.
+    iface: Option<u32>,
 }
 
 impl OutboundHandleKey {
@@ -1448,6 +1452,7 @@ mod tests {
             outbound_name: "proxy".to_owned(),
             src_addr: src(),
             destination: None,
+            iface: None,
         }
     }
 
@@ -2035,6 +2040,7 @@ mod tests {
             outbound_name: "slow".to_owned(),
             src_addr: src(),
             destination: None,
+            iface: None,
         };
 
         for _ in 0..UDP_SESSION_QUEUE * 2 {
@@ -2252,6 +2258,141 @@ mod tests {
         *default.write().await = iface(1);
         assert_eq!(route(None).await, Some(1));
         assert_eq!(route(iface(2)).await, Some(2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn udp_flows_on_different_interfaces_get_separate_sockets()
+    -> anyhow::Result<()> {
+        use crate::{
+            app::{
+                outbound::manager::{OutboundManager, OutboundManagerOptions},
+                profile::ThreadSafeCacheFile,
+                remote_content_manager::ProxyHealth,
+                router::Router,
+            },
+            config::rule::RuleType,
+            proxy::{datagram::ChannelDatagram, direct},
+        };
+        use tokio::net::UdpSocket;
+
+        use crate::app::dns::{Config, EnhancedResolver};
+        use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+
+        // The loopback interface is named differently across platforms
+        // (lo, lo0, ...), so find it by its loopback address.
+        let loopback = NetworkInterface::show()?
+            .into_iter()
+            .find(|iface| iface.addr.iter().any(|addr| addr.ip().is_loopback()))
+            .map(|iface| iface.name)
+            .ok_or_else(|| anyhow::anyhow!("no loopback interface found"))?;
+        assert!(
+            crate::app::net::get_interface_by_name(&loopback).is_some(),
+            "loopback interface {loopback} was not found by name"
+        );
+        let loopback_param = format!("interface={loopback}");
+        let resolver: ThreadSafeDNSResolver = Arc::new(
+            EnhancedResolver::new(
+                Config::default(),
+                ThreadSafeCacheFile::new("", false),
+                None,
+                Default::default(),
+                None,
+                None,
+            )
+            .await,
+        );
+        let outbounds = OutboundManager::new(OutboundManagerOptions {
+            plain_outbounds: vec![Arc::new(direct::Handler::new(PROXY_DIRECT))],
+            groups: vec![],
+            proxy_providers: HashMap::new(),
+            proxy_names: vec![],
+            dns_resolver: resolver.clone(),
+            cache_store: ThreadSafeCacheFile::new("", false),
+            cwd: ".".to_owned(),
+            proxy_health: ProxyHealth::for_test(resolver.clone()),
+            outbound_registry: Default::default(),
+            plugins: Default::default(),
+        })
+        .await?;
+        let a = UdpSocket::bind("127.0.0.1:0").await?;
+        let b = UdpSocket::bind("127.0.0.1:0").await?;
+        let port_a = a.local_addr()?.port().to_string();
+        let port_b = b.local_addr()?.port().to_string();
+        let router = Router::new(
+            vec![
+                RuleType::new(
+                    "DST-PORT",
+                    &port_a,
+                    PROXY_DIRECT,
+                    Some(vec![loopback_param.as_str()]),
+                )?,
+                RuleType::new(
+                    "DST-PORT",
+                    &port_b,
+                    PROXY_DIRECT,
+                    Some(vec!["interface=no-such-if0"]),
+                )?,
+            ],
+            HashMap::new(),
+            resolver.clone(),
+            None,
+            None,
+            None,
+            ".".to_owned(),
+        )?;
+        let dispatcher = Dispatcher::new(
+            Arc::new(outbounds),
+            Arc::new(router),
+            resolver,
+            RunMode::Rule,
+            Manager::new(),
+            None,
+            Default::default(),
+        );
+        let (replies, _inbound) = tokio::sync::mpsc::channel(8);
+        let (client, packets) = tokio::sync::mpsc::channel(8);
+        let _close = dispatcher
+            .dispatch_datagram(
+                Session {
+                    network: crate::session::Network::Udp,
+                    ..Default::default()
+                },
+                Box::new(ChannelDatagram::new(replies, packets)),
+            )
+            .await;
+
+        // Both flows come from one client socket and use the same outbound,
+        // but their rules select different interfaces (the second one is
+        // unknown, so it falls back to the default interface). Each needs its
+        // own outbound socket, which the destinations see as different source
+        // ports.
+        let mut buf = [0; 64];
+        client
+            .send(UdpPacket::new(
+                b"to a".to_vec(),
+                src().into(),
+                a.local_addr()?.into(),
+            ))
+            .await?;
+        let (_, from_a) =
+            tokio::time::timeout(Duration::from_secs(3), a.recv_from(&mut buf))
+                .await??;
+        client
+            .send(UdpPacket::new(
+                b"to b".to_vec(),
+                src().into(),
+                b.local_addr()?.into(),
+            ))
+            .await?;
+        let (_, from_b) =
+            tokio::time::timeout(Duration::from_secs(3), b.recv_from(&mut buf))
+                .await??;
+        assert_ne!(
+            from_a.port(),
+            from_b.port(),
+            "flows routed through different interfaces shared an outbound socket"
+        );
         Ok(())
     }
 
