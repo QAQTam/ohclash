@@ -440,10 +440,11 @@ pub fn try_create_dualstack_socket(
 }
 
 /// Create a dual-stack UDP socket bound to `[::]`, falling back to an IPv4
-/// socket bound to `0.0.0.0` if IPv6 is unavailable.  The resulting socket
-/// can send to both IPv4 and IPv6 destinations without EAFNOSUPPORT, which
-/// is required when one outbound socket is reused across destinations with
-/// different address families (e.g. in the DIRECT handler).
+/// socket bound to `0.0.0.0` if IPv6 is unavailable (either host-wide or on
+/// `iface`). The resulting socket can send to both IPv4 and IPv6 destinations
+/// without EAFNOSUPPORT, which is required when one outbound socket is reused
+/// across destinations with different address families (e.g. in the DIRECT
+/// handler).
 pub fn new_dual_stack_udp_socket(
     iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
@@ -451,18 +452,20 @@ pub fn new_dual_stack_udp_socket(
     let dual_stack = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
     let ipv4_only = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
 
-    let (socket, bind_addr) =
-        match try_create_dualstack_socket(dual_stack, socket2::Type::DGRAM) {
-            Ok((s, true)) => (s, dual_stack),
-            Ok((_, false)) | Err(_) => (
-                socket2::Socket::new(
-                    socket2::Domain::IPV4,
-                    socket2::Type::DGRAM,
-                    None,
-                )?,
-                ipv4_only,
-            ),
-        };
+    // An IPv4-only interface rejects binding IPv6 by family (WSAEINVAL on
+    // Windows with TCP/IPv6 disabled). Elsewhere binding ignores the family
+    // or does not happen, so keep dual-stack for link-local IPv6.
+    let want_v6 = !cfg!(any(windows, target_vendor = "apple"))
+        || iface.is_none_or(|i| i.addr_v6.is_some() || i.addr_v4.is_none());
+    let (socket, bind_addr) = match want_v6
+        .then(|| try_create_dualstack_socket(dual_stack, socket2::Type::DGRAM))
+    {
+        Some(Ok((s, true))) => (s, dual_stack),
+        _ => (
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?,
+            ipv4_only,
+        ),
+    };
 
     if let Some(iface) = iface {
         let family = socket2::Domain::for_address(bind_addr);
@@ -765,6 +768,24 @@ mod tests {
             0,
             "socket must have a non-zero local port even when iface is set"
         );
+    }
+
+    /// An IPv4-only interface gets an IPv4 socket: binding IPv6 to it fails
+    /// with WSAEINVAL on Windows adapters with TCP/IPv6 disabled.
+    #[cfg(any(windows, target_vendor = "apple"))]
+    #[tokio::test]
+    async fn dual_stack_socket_on_ipv4_only_interface_is_ipv4() -> io::Result<()> {
+        let Some(OutboundInterface::Explicit(mut info)) = find_loopback_iface()
+        else {
+            return Ok(());
+        };
+        info.addr_v6 = None;
+        let socket = new_dual_stack_udp_socket(
+            Some(&OutboundInterface::Explicit(info)),
+            None,
+        )?;
+        assert!(socket.local_addr()?.is_ipv4());
+        Ok(())
     }
 
     /// Without a family hint, a socket for an interface with IPv6 still
