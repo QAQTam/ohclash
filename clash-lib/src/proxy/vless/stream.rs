@@ -151,6 +151,11 @@ impl VlessStream {
         }
     }
 
+    fn fail_handshake(&mut self, err: io::Error) -> io::Error {
+        self.record_handshake(&Err(io::Error::new(err.kind(), err.to_string())));
+        err
+    }
+
     fn build_handshake_header(&self) -> BytesMut {
         let mut buf = BytesMut::new();
 
@@ -187,13 +192,19 @@ impl VlessStream {
             unreachable!("poll_drain_header called outside Sending");
         };
         while *pos < header.len() {
-            let n =
-                ready!(Pin::new(&mut self.inner).poll_write(cx, &header[*pos..]))
-                    .inspect_err(|e| {
-                        error!("Failed to send VLESS handshake: {}", e)
-                    })?;
+            let n = match ready!(
+                Pin::new(&mut self.inner).poll_write(cx, &header[*pos..])
+            ) {
+                Ok(n) => n,
+                Err(err) => {
+                    error!("Failed to send VLESS handshake: {}", err);
+                    return Poll::Ready(Err(self.fail_handshake(err)));
+                }
+            };
             if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                return Poll::Ready(Err(
+                    self.fail_handshake(io::ErrorKind::WriteZero.into())
+                ));
             }
             *pos += n;
         }
@@ -289,24 +300,27 @@ impl AsyncRead for VlessStream {
                 // once the header is out, the response wakes us and the next
                 // poll takes the branch below.
                 let before = buf.filled().len();
-                ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+                let can_read = buf.remaining() > 0;
+                if let Err(err) =
+                    ready!(Pin::new(&mut this.inner).poll_read(cx, buf))
+                {
+                    return Poll::Ready(Err(this.fail_handshake(err)));
+                }
                 if buf.filled().len() != before {
                     buf.set_filled(before);
-                    return Poll::Ready(Err(io::Error::new(
+                    return Poll::Ready(Err(this.fail_handshake(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "VLESS server sent data before the request",
-                    )));
+                    ))));
+                }
+                if can_read {
+                    this.fail_handshake(io::ErrorKind::UnexpectedEof.into());
                 }
                 return Poll::Ready(Ok(()));
             }
-            let response = ready!(this.poll_response(cx));
-            if let Err(err) = &response {
-                this.record_handshake(&Err(io::Error::new(
-                    err.kind(),
-                    err.to_string(),
-                )));
+            if let Err(err) = ready!(this.poll_response(cx)) {
+                return Poll::Ready(Err(this.fail_handshake(err)));
             }
-            response?;
         }
 
         Pin::new(&mut this.inner).poll_read(cx, buf)
@@ -350,20 +364,13 @@ impl AsyncWrite for VlessStream {
                         Ok(n) => n,
                         Err(err) => {
                             error!("Failed to send VLESS handshake: {}", err);
-                            this.record_handshake(&Err(io::Error::new(
-                                err.kind(),
-                                err.to_string(),
-                            )));
-                            return Poll::Ready(Err(err));
+                            return Poll::Ready(Err(this.fail_handshake(err)));
                         }
                     };
                     if n == 0 {
-                        let err = io::Error::from(io::ErrorKind::WriteZero);
-                        this.record_handshake(&Err(io::Error::new(
-                            err.kind(),
-                            err.to_string(),
-                        )));
-                        return Poll::Ready(Err(err));
+                        return Poll::Ready(Err(
+                            this.fail_handshake(io::ErrorKind::WriteZero.into())
+                        ));
                     }
                     if n < remaining {
                         *pos += n;
@@ -544,6 +551,57 @@ mod tests {
         let mut sent = Vec::new();
         server.read_to_end(&mut sent).await?;
         assert_eq!(sent, header);
+        Ok(())
+    }
+
+    fn handshake_failed(diagnostics: &ConnectDiagnostics) -> bool {
+        diagnostics.snapshot().iter().any(|stage| {
+            stage.name == ConnectStageName::ProxyHandshake
+                && matches!(
+                    stage.outcome,
+                    crate::session::ConnectStageOutcome::Failure
+                )
+        })
+    }
+
+    /// Leaves the stream in `Sending` with the server end closed.
+    fn half_sent_stream(
+        diagnostics: &ConnectDiagnostics,
+    ) -> anyhow::Result<VlessStream> {
+        use futures::FutureExt;
+        use tokio::io::AsyncWriteExt;
+        let (client, server) = tokio::io::duplex(8);
+        let mut s = VlessStream::new_with_diagnostics(
+            Box::new(client),
+            TEST_UUID,
+            &tcp_dest(),
+            false,
+            None,
+            diagnostics.clone(),
+        )?;
+        anyhow::ensure!(s.write(b"x").now_or_never().is_none());
+        drop(server);
+        Ok(s)
+    }
+
+    #[tokio::test]
+    async fn eof_before_the_request_is_sent_fails_the_handshake()
+    -> anyhow::Result<()> {
+        use tokio::io::AsyncReadExt;
+        let diagnostics = ConnectDiagnostics::default();
+        let mut s = half_sent_stream(&diagnostics)?;
+        assert_eq!(s.read(&mut [0; 8]).await?, 0);
+        assert!(handshake_failed(&diagnostics));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_shutdown_drain_fails_the_handshake() -> anyhow::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let diagnostics = ConnectDiagnostics::default();
+        let mut s = half_sent_stream(&diagnostics)?;
+        assert!(s.shutdown().await.is_err());
+        assert!(handshake_failed(&diagnostics));
         Ok(())
     }
 

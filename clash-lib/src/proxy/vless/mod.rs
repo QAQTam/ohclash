@@ -13,7 +13,7 @@ use crate::{
         Connected, ConnectedDatagram, ConnectedStream,
         datagram::{EmptyPacket, FramedDatagram, LengthPacketCodec},
     },
-    session::Session,
+    session::{ConnectStageName, Session},
 };
 use async_trait::async_trait;
 use erased_serde::Serialize as ErasedSerialize;
@@ -72,17 +72,29 @@ impl Handler {
 
         // Only Vision can trigger a splice; everything else takes the plain
         // TLS path so it doesn't pay for per-record reads in `RecordReads`.
-        let (s, vision_opts) = match self.opts.tls.as_ref() {
-            Some(tls) if use_vision => tls.wrap_spliced(s).await?,
-            Some(tls) => (tls.wrap(s).await?, None),
-            None => (s, None),
-        };
-
-        let s = if let Some(transport) = self.opts.transport.as_ref() {
-            transport.wrap(s).await?
-        } else {
-            s
-        };
+        let transport_started = std::time::Instant::now();
+        let wrapped = async {
+            let (s, vision_opts) = match self.opts.tls.as_ref() {
+                Some(tls) if use_vision => tls.wrap_spliced(s).await?,
+                Some(tls) => (tls.wrap(s).await?, None),
+                None => (s, None),
+            };
+            let s = match self.opts.transport.as_ref() {
+                Some(transport) => transport.wrap(s).await?,
+                None => s,
+            };
+            io::Result::Ok((s, vision_opts))
+        }
+        .await;
+        sess.connect_diagnostics.record(
+            ConnectStageName::ProxyTransport,
+            transport_started,
+            &wrapped
+                .as_ref()
+                .map(|_| ())
+                .map_err(|err| io::Error::new(err.kind(), err.to_string())),
+        );
+        let (s, vision_opts) = wrapped?;
 
         let vless_stream = SendHeader::new(VlessStream::new_with_diagnostics(
             s,

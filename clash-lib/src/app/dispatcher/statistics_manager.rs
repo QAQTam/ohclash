@@ -757,7 +757,11 @@ impl Manager {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        let cutoff = diagnostic_cutoff(
+            self.diagnostic_retention_secs.load(Ordering::Relaxed),
+        );
         let mut recent_closed = self.closed_flows_snapshot();
+        recent_closed.retain(|flow| flow.closed_at >= cutoff);
         let keep_from = recent_closed.len().saturating_sub(100);
         recent_closed.drain(..keep_from);
         let mut connections = vec![];
@@ -1174,6 +1178,34 @@ mod tests {
 
         mgr.activate(&resolver, Some(2), None).await;
         assert_eq!(mgr.closed_flows_snapshot().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn snapshot_drops_closed_flows_past_diagnostic_retention() {
+        let mgr = Manager::new();
+        let uuid = uuid::Uuid::from_u128(1);
+        let (close, _closed) = tokio::sync::oneshot::channel();
+        mgr.track(
+            Arc::new(TrackerInfo {
+                uuid,
+                ..Default::default()
+            }),
+            close,
+        );
+        mgr.untrack(uuid);
+        assert_eq!(mgr.snapshot().recent_closed.len(), 1);
+
+        for flow in &mut mgr
+            .closed_flows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ring
+        {
+            flow.closed_at -= chrono::Duration::seconds(301);
+        }
+        assert!(mgr.snapshot().recent_closed.is_empty());
+        assert!(mgr.connection_diagnostic(uuid).is_none());
+        assert_eq!(mgr.closed_flows_snapshot().len(), 1);
     }
 
     #[test]

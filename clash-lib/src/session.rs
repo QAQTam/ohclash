@@ -571,6 +571,8 @@ impl DiagnosticState {
                             | ConnectStageName::InboundDatagramReceived
                             | ConnectStageName::InboundAccepted
                             | ConnectStageName::RouteSelection
+                            | ConnectStageName::FirstPacketSent
+                            | ConnectStageName::FirstResponseReceived
                     )
                 })
                 .unwrap_or(0);
@@ -815,6 +817,28 @@ fn insuff_bytes() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_cap_keeps_the_first_packet_and_response() {
+        let diagnostics = ConnectDiagnostics::default();
+        for name in [
+            ConnectStageName::FirstPacketSent,
+            ConnectStageName::FirstResponseReceived,
+        ] {
+            diagnostics.record_event(name, ConnectStageOutcome::Success, None);
+        }
+        for _ in 0..DiagnosticState::MAX_STAGES {
+            diagnostics.record_event(
+                ConnectStageName::DestinationDns,
+                ConnectStageOutcome::Success,
+                None,
+            );
+        }
+        let stages = diagnostics.snapshot();
+        assert_eq!(stages.len(), DiagnosticState::MAX_STAGES);
+        assert_eq!(stages[0].name, ConnectStageName::FirstPacketSent);
+        assert_eq!(stages[1].name, ConnectStageName::FirstResponseReceived);
+    }
 
     #[test]
     fn peek_read_domain_missing_port_is_err() {
