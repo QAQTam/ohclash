@@ -21,7 +21,10 @@ pub struct SuccinctMatcherGroup {
 }
 
 impl SuccinctMatcherGroup {
-    pub fn try_new(domains: Vec<Domain>, not: bool) -> Result<Self, crate::Error> {
+    pub fn try_new<'a>(
+        domains: impl IntoIterator<Item = &'a Domain>,
+        not: bool,
+    ) -> Result<Self, crate::Error> {
         let mut exact = HashSet::new();
         let mut suffix_trie = DomainSuffixTrie::new();
         let mut plain_patterns = Vec::new();
@@ -34,10 +37,10 @@ impl SuccinctMatcherGroup {
 
             match t {
                 Type::Plain => {
-                    plain_patterns.push(domain.value);
+                    plain_patterns.push(domain.value.as_str());
                 }
                 Type::Regex => {
-                    let matcher = try_new_matcher(domain.value, t)?;
+                    let matcher = try_new_matcher(domain.value.clone(), t)?;
                     regex_matchers.push(matcher);
                 }
                 Type::Domain => {

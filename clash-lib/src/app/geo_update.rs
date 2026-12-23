@@ -14,7 +14,7 @@ use crate::{
 };
 use anyhow::{Context, bail};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs, io,
     net::IpAddr,
     path::{Path, PathBuf},
@@ -58,9 +58,18 @@ impl GeoDatabases {
         config: &General,
         client: &HttpClient,
     ) -> crate::Result<Self> {
+        Self::load_with_site_filter(cwd, config, client, None).await
+    }
+
+    pub(crate) async fn load_with_site_filter(
+        cwd: &Path,
+        config: &General,
+        client: &HttpClient,
+        wanted_sites: Option<&HashSet<String>>,
+    ) -> crate::Result<Self> {
         tokio::time::timeout(
             GEODATA_DOWNLOAD_TIMEOUT,
-            Self::load_initial(cwd, config, client),
+            Self::load_initial(cwd, config, client, wanted_sites),
         )
         .await
         .map_err(|_| {
@@ -72,6 +81,7 @@ impl GeoDatabases {
         cwd: &Path,
         config: &General,
         client: &HttpClient,
+        wanted_sites: Option<&HashSet<String>>,
     ) -> crate::Result<Self> {
         let mut snapshot = Snapshot::default();
         let mut sources = Vec::new();
@@ -103,19 +113,25 @@ impl GeoDatabases {
             });
         }
         if let Some(path) = &config.geosite {
-            let path = cwd.join(path);
-            let urls = config.geosite_download_url.clone().unwrap_or_else(|| {
-                DEFAULT_GEOSITE_DOWNLOAD_URLS
-                    .iter()
-                    .map(|&url| url.to_owned())
-                    .collect()
-            });
-            snapshot.sites = Some(GeoData::new(&path, &urls, client).await?);
-            sources.push(Source {
-                kind: Database::GeoSite,
-                path,
-                urls,
-            });
+            let skip_load = wanted_sites.is_some_and(HashSet::is_empty);
+            if !skip_load {
+                let path = cwd.join(path);
+                let urls = config.geosite_download_url.clone().unwrap_or_else(|| {
+                    DEFAULT_GEOSITE_DOWNLOAD_URLS
+                        .iter()
+                        .map(|&url| url.to_owned())
+                        .collect()
+                });
+                snapshot.sites = Some(
+                    GeoData::new_selected(&path, &urls, client, wanted_sites)
+                        .await?,
+                );
+                sources.push(Source {
+                    kind: Database::GeoSite,
+                    path,
+                    urls,
+                });
+            }
         }
         Ok(Self {
             sources,
@@ -197,6 +213,8 @@ impl GeoDatabases {
             }
             std::mem::swap(&mut *current, &mut next);
             drop(current);
+            drop(next);
+            crate::app::dispatcher::release_allocator_memory();
             Ok(())
         })
         .await?

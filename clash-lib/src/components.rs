@@ -14,18 +14,23 @@ use crate::{
         outbound::manager::{OutboundManager, OutboundManagerOptions},
         profile,
         remote_content_manager::ProxyHealth,
-        router::Router,
+        router::{Router, rules::geodata::extract_site_code},
     },
     common::auth,
     config,
     config::{
-        InternalConfig, internal::proxy::OutboundProxy, listener::InboundProviderDef,
+        InternalConfig,
+        internal::{
+            proxy::OutboundProxy,
+            rule::{RuleKind, RuleType},
+        },
+        listener::InboundProviderDef,
     },
     proxy,
     runner::Runner,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, OnceLock},
 };
@@ -400,14 +405,25 @@ pub(crate) async fn create_components(
         );
     }
 
+    // Rule providers compile GeoSite groups whenever they refresh, so only
+    // keep/decode the full database when rule providers exist or a composite
+    // rule references GEOSITE (whose codes are parsed by CompositeRule).
+    let keep_sites = !config.rule_providers.is_empty();
+    let wanted_sites = if keep_sites {
+        None
+    } else {
+        collect_geosite_codes(&config.rules)
+    };
+
     // The new router needs the databases to compile its rules. During a
     // reload the current dispatcher remains available for these downloads.
     let geo_client =
         |dispatcher| client.for_geodata(outbound_manager.clone(), dispatcher);
-    let geo_databases = GeoDatabases::load(
+    let geo_databases = GeoDatabases::load_with_site_filter(
         &cwd,
         &config.general,
         &geo_client(active.map(|x| x.dispatcher.clone())),
+        wanted_sites.as_ref(),
     )
     .await?;
     let country_mmdb = geo_databases.mmdb(Database::Country);
@@ -418,8 +434,6 @@ pub(crate) async fn create_components(
     }
 
     debug!("initializing router");
-    // Rule providers compile GeoSite groups whenever they refresh.
-    let keep_sites = !config.rule_providers.is_empty();
     let router = Router::new(
         config.rules,
         config.rule_providers,
@@ -438,6 +452,7 @@ pub(crate) async fn create_components(
     if !keep_sites {
         geo_databases.release_sites();
     }
+    crate::app::dispatcher::release_allocator_memory();
 
     if let Some(rd) = &rule_dispatch
         && rd.router.set(Arc::downgrade(&router)).is_err()
@@ -538,4 +553,27 @@ pub(crate) async fn create_components(
         dns_enabled: dns_enable,
         config_facts,
     })
+}
+
+/// Collects the lowercased `GEOSITE` category codes referenced by `rules`.
+/// Returns `None` if a composite rule embeds `GEOSITE` so the caller falls
+/// back to loading the full database.
+fn collect_geosite_codes(rules: &[RuleType]) -> Option<HashSet<String>> {
+    let mut codes = HashSet::new();
+    for rule in rules {
+        match rule.kind() {
+            RuleKind::GeoSite { country_code, .. } => {
+                if let Some(code) = extract_site_code(country_code) {
+                    codes.insert(code.to_ascii_lowercase());
+                }
+            }
+            RuleKind::Composite { expression, .. } => {
+                if expression.to_ascii_uppercase().contains("GEOSITE") {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(codes)
 }

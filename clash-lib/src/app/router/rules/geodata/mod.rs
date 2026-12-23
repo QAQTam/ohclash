@@ -10,6 +10,16 @@ mod attribute;
 mod matcher_group;
 mod str_matcher;
 
+pub(crate) fn extract_site_code(country_code: &str) -> Option<&str> {
+    let trimmed = country_code.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_not = trimmed.strip_prefix('!').unwrap_or(trimmed);
+    let code = without_not.split('@').next()?;
+    (!code.is_empty()).then_some(code)
+}
+
 // if country_code is empty, return None
 // or will return the parsed **real** code and the attr list and if the code is
 // negated
@@ -98,12 +108,7 @@ impl GeoData {
                 "geosite matcher, country code {code} not found"
             ))
         })?;
-        let domains = list
-            .domain
-            .iter()
-            .filter(|d| attrs.matches(d))
-            .cloned()
-            .collect();
+        let domains = list.domain.iter().filter(|d| attrs.matches(d));
         SuccinctMatcherGroup::try_new(domains, not)
     }
 }

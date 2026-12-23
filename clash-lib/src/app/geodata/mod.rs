@@ -1,8 +1,12 @@
 use super::http_client::{HttpClient, download_to_temp, forces_download};
 use crate::{Error, app::router::rules::geodata::DomainGroupMatcher};
 use geodata_proto::domain::Type;
-use prost::Message;
-use std::{path::Path, time::Duration};
+use prost::{
+    Message,
+    bytes::Buf,
+    encoding::{DecodeContext, WireType, decode_key, decode_length_delimiter, skip_field},
+};
+use std::{collections::HashSet, path::Path, time::Duration};
 use tempfile::NamedTempFile;
 use tracing::{debug, warn};
 
@@ -52,9 +56,21 @@ impl GeoData {
         urls: &[impl AsRef<str>],
         client: &HttpClient,
     ) -> Result<Self, Error> {
+        Self::new_selected(path, urls, client, None).await
+    }
+
+    pub async fn new_selected(
+        path: &Path,
+        urls: &[impl AsRef<str>],
+        client: &HttpClient,
+        wanted_codes: Option<&HashSet<String>>,
+    ) -> Result<Self, Error> {
         debug!("geosite path: {}", path.display());
         if path.exists() && !urls.iter().any(|url| forces_download(url.as_ref())) {
-            return Self::from_file(path).await;
+            return match wanted_codes {
+                Some(codes) => Self::from_file_selected(path, codes).await,
+                None => Self::from_file(path).await,
+            };
         }
         let parent = path.parent().unwrap_or(Path::new("."));
         let (file, sites) =
@@ -62,7 +78,10 @@ impl GeoData {
                 Error::InvalidConfig(format!("geosite download failed: {e}"))
             })?;
         file.persist(path).map_err(|e| e.error)?;
-        Ok(sites)
+        Ok(match wanted_codes {
+            Some(codes) => sites.retain_codes(codes),
+            None => sites,
+        })
     }
 
     pub(crate) async fn download(
@@ -107,11 +126,89 @@ impl GeoData {
         Self::decode(&bytes)
     }
 
+    pub async fn from_file_selected<P: AsRef<Path>>(
+        path: P,
+        wanted_codes: &HashSet<String>,
+    ) -> Result<Self, Error> {
+        if wanted_codes.is_empty() {
+            return Ok(Self {
+                cache: geodata_proto::GeoSiteList::default(),
+            });
+        }
+        let path = path.as_ref().to_path_buf();
+        let wanted = wanted_codes.clone();
+        tokio::task::spawn_blocking(move || {
+            let bytes = std::fs::read(&path)?;
+            Self::decode_selected(&bytes, &wanted)
+        })
+        .await
+        .map_err(|e| Error::Operation(format!("geosite decode task failed: {e}")))?
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let cache = geodata_proto::GeoSiteList::decode(bytes).map_err(|x| {
             Error::InvalidConfig(format!("geosite decode failed: {x}"))
         })?;
         Ok(Self { cache })
+    }
+
+    /// Decodes only the `GeoSite` entries whose `country_code` matches
+    /// `wanted_codes` (case-insensitively), skipping every other submessage
+    /// without allocating its `Domain` list.
+    pub fn decode_selected(
+        bytes: &[u8],
+        wanted_codes: &HashSet<String>,
+    ) -> Result<Self, Error> {
+        if wanted_codes.is_empty() {
+            return Ok(Self {
+                cache: geodata_proto::GeoSiteList::default(),
+            });
+        }
+        let mut buf = bytes;
+        let ctx = DecodeContext::default();
+        let mut entry = Vec::with_capacity(wanted_codes.len());
+        while buf.has_remaining() {
+            let (tag, wire_type) = decode_key(&mut buf).map_err(|x| {
+                Error::InvalidConfig(format!("geosite decode failed: {x}"))
+            })?;
+            if tag == 1 && wire_type == WireType::LengthDelimited {
+                let len = decode_length_delimiter(&mut buf).map_err(|x| {
+                    Error::InvalidConfig(format!("geosite decode failed: {x}"))
+                })?;
+                if buf.len() < len {
+                    return Err(Error::InvalidConfig(
+                        "geosite decode failed: buffer underflow".into(),
+                    ));
+                }
+                let entry_bytes = &buf[..len];
+                buf.advance(len);
+                let code = peek_country_code(entry_bytes)?;
+                if code.is_some_and(|c| {
+                    wanted_codes.iter().any(|w| w.eq_ignore_ascii_case(c))
+                }) {
+                    let site = geodata_proto::GeoSite::decode(entry_bytes).map_err(
+                        |x| Error::InvalidConfig(format!("geosite decode failed: {x}")),
+                    )?;
+                    entry.push(site);
+                }
+            } else {
+                skip_field(wire_type, tag, &mut buf, ctx.clone()).map_err(|x| {
+                    Error::InvalidConfig(format!("geosite decode failed: {x}"))
+                })?;
+            }
+        }
+        Ok(Self {
+            cache: geodata_proto::GeoSiteList { entry },
+        })
+    }
+
+    fn retain_codes(mut self, wanted_codes: &HashSet<String>) -> Self {
+        self.cache.entry.retain(|site| {
+            wanted_codes
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(&site.country_code))
+        });
+        self
     }
 
     pub fn validate(&self) -> Result<(), Error> {
@@ -137,5 +234,84 @@ impl GeoData {
             }
         }
         Ok(())
+    }
+}
+
+fn peek_country_code(mut bytes: &[u8]) -> Result<Option<&str>, Error> {
+    let ctx = DecodeContext::default();
+    while bytes.has_remaining() {
+        let (tag, wire_type) = decode_key(&mut bytes).map_err(|x| {
+            Error::InvalidConfig(format!("geosite decode failed: {x}"))
+        })?;
+        if tag == 1 && wire_type == WireType::LengthDelimited {
+            let len = decode_length_delimiter(&mut bytes).map_err(|x| {
+                Error::InvalidConfig(format!("geosite decode failed: {x}"))
+            })?;
+            if bytes.len() < len {
+                return Err(Error::InvalidConfig(
+                    "geosite decode failed: buffer underflow".into(),
+                ));
+            }
+            let code = std::str::from_utf8(&bytes[..len]).map_err(|_| {
+                Error::InvalidConfig("geosite decode failed: invalid utf-8".into())
+            })?;
+            return Ok(Some(code));
+        }
+        skip_field(wire_type, tag, &mut bytes, ctx.clone()).map_err(|x| {
+            Error::InvalidConfig(format!("geosite decode failed: {x}"))
+        })?;
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geodata_proto::{Domain, GeoSite, GeoSiteList};
+
+    fn make_site(code: &str, domain: &str) -> GeoSite {
+        GeoSite {
+            country_code: code.to_owned(),
+            domain: vec![Domain {
+                r#type: Type::Domain.into(),
+                value: domain.to_owned(),
+                attribute: vec![],
+            }],
+        }
+    }
+
+    #[test]
+    fn decode_selected_keeps_only_wanted_categories() {
+        let bytes = GeoSiteList {
+            entry: vec![
+                make_site("GOOGLE", "google.com"),
+                make_site("CN", "baidu.com"),
+                make_site("TELEGRAM", "t.me"),
+            ],
+        }
+        .encode_to_vec();
+
+        let wanted: HashSet<String> = ["cn".to_owned()].into_iter().collect();
+        let data = GeoData::decode_selected(&bytes, &wanted).unwrap();
+        assert_eq!(data.cache.entry.len(), 1);
+        assert!(data.get("cn").is_some());
+        assert!(data.get("google").is_none());
+        assert!(data.get("telegram").is_none());
+    }
+
+    #[test]
+    fn decode_selected_empty_wanted_skips_entries() {
+        let bytes = b"not even parsed when wanted is empty";
+        let wanted = HashSet::new();
+        let data = GeoData::decode_selected(bytes, &wanted).unwrap();
+        assert!(data.cache.entry.is_empty());
+    }
+
+    #[test]
+    fn decode_selected_rejects_truncated_entry() {
+        // field 1 (length-delimited), len 10, only 2 bytes present
+        let bytes = b"\x0a\x0a\x0a\x01";
+        let wanted: HashSet<String> = ["cn".to_owned()].into_iter().collect();
+        assert!(GeoData::decode_selected(bytes, &wanted).is_err());
     }
 }
