@@ -12,7 +12,73 @@ pub static DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL: &str =
 pub static DEFAULT_ASN_MMDB_DOWNLOAD_URL: &str = "https://git.io/GeoLite2-ASN.mmdb";
 
 pub struct Mmdb {
-    reader: maxminddb::Reader<Vec<u8>>,
+    reader: MmdbReader,
+}
+
+enum MmdbReader {
+    Mmap(maxminddb::Reader<maxminddb::Mmap>),
+    #[cfg(test)]
+    Bytes(maxminddb::Reader<Vec<u8>>),
+}
+
+fn decode_country<S: AsRef<[u8]>>(
+    reader: &maxminddb::Reader<S>,
+    ip: IpAddr,
+) -> std::io::Result<MmdbLookupCountry> {
+    let record = reader.lookup(ip).map_err(map_io_error)?;
+    let mut codes = if let Ok(country) = record.decode::<geoip2::Country>() {
+        let code = country.and_then(|c| c.country.iso_code);
+        code.map(str::to_owned).into_iter().collect()
+    } else if let Ok(code) = record.decode::<String>() {
+        // mihomo's geoip.metadb stores a string or a list of strings.
+        code.into_iter().collect()
+    } else {
+        let codes = record.decode::<Vec<String>>().map_err(new_io_error)?;
+        codes.unwrap_or_default()
+    };
+    codes.retain(|code| !code.is_empty());
+    if codes.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "country not found",
+        ));
+    }
+    codes
+        .iter_mut()
+        .for_each(|code| code.make_ascii_uppercase());
+    Ok(MmdbLookupCountry { codes })
+}
+
+fn decode_asn<S: AsRef<[u8]>>(
+    reader: &maxminddb::Reader<S>,
+    ip: IpAddr,
+) -> std::io::Result<MmdbLookupAsn> {
+    match reader
+        .lookup(ip)
+        .map_err(map_io_error)?
+        .decode::<geoip2::Asn>()
+    {
+        Err(err) => Err(new_io_error(err)),
+        Ok(Some(asn)) => Ok(MmdbLookupAsn {
+            number: asn.autonomous_system_number,
+            asn_name: asn
+                .autonomous_system_organization
+                .unwrap_or_default()
+                .to_string(),
+        }),
+        Ok(None) => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "asn not found",
+        )),
+    }
+}
+
+fn open_mmap_reader(
+    path: &Path,
+) -> Result<maxminddb::Reader<maxminddb::Mmap>, maxminddb::MaxMindDbError> {
+    // SAFETY: MMDB files are replaced atomically via rename and are never
+    // truncated or overwritten in place while mapped.
+    unsafe { maxminddb::Reader::open_mmap(path) }
 }
 
 pub type MmdbLookup = Arc<dyn MmdbLookupTrait + Send + Sync>;
@@ -51,58 +117,29 @@ pub trait MmdbLookupTrait {
 
 impl MmdbLookupTrait for Mmdb {
     fn lookup_country(&self, ip: IpAddr) -> std::io::Result<MmdbLookupCountry> {
-        let record = self.reader.lookup(ip).map_err(map_io_error)?;
-        let mut codes = if let Ok(country) = record.decode::<geoip2::Country>() {
-            let code = country.and_then(|c| c.country.iso_code);
-            code.map(str::to_owned).into_iter().collect()
-        } else if let Ok(code) = record.decode::<String>() {
-            // mihomo's geoip.metadb stores a string or a list of strings.
-            code.into_iter().collect()
-        } else {
-            let codes = record.decode::<Vec<String>>().map_err(new_io_error)?;
-            codes.unwrap_or_default()
-        };
-        codes.retain(|code| !code.is_empty());
-        if codes.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "country not found",
-            ));
+        match &self.reader {
+            MmdbReader::Mmap(reader) => decode_country(reader, ip),
+            #[cfg(test)]
+            MmdbReader::Bytes(reader) => decode_country(reader, ip),
         }
-        codes
-            .iter_mut()
-            .for_each(|code| code.make_ascii_uppercase());
-        Ok(MmdbLookupCountry { codes })
     }
 
     fn lookup_asn(&self, ip: IpAddr) -> std::io::Result<MmdbLookupAsn> {
-        match self
-            .reader
-            .lookup(ip)
-            .map_err(map_io_error)?
-            .decode::<geoip2::Asn>()
-        {
-            Err(err) => Err(new_io_error(err)),
-            Ok(Some(asn)) => Ok(MmdbLookupAsn {
-                number: asn.autonomous_system_number,
-                asn_name: asn
-                    .autonomous_system_organization
-                    .unwrap_or_default()
-                    .to_string(),
-            }),
-            Ok(None) => Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "asn not found",
-            )),
+        match &self.reader {
+            MmdbReader::Mmap(reader) => decode_asn(reader, ip),
+            #[cfg(test)]
+            MmdbReader::Bytes(reader) => decode_asn(reader, ip),
         }
     }
 }
 
 impl Mmdb {
     pub fn open_verified(path: &Path) -> anyhow::Result<Self> {
-        let reader = maxminddb::Reader::open_readfile(path)?;
+        let reader = open_mmap_reader(path)?;
         reader.verify()?;
-        Ok(Self { reader })
+        Ok(Self {
+            reader: MmdbReader::Mmap(reader),
+        })
     }
 
     pub async fn new<P: AsRef<Path>>(
@@ -112,14 +149,16 @@ impl Mmdb {
     ) -> Result<Mmdb, Error> {
         debug!("mmdb path: {}", path.as_ref().to_string_lossy());
         let reader = Self::load_mmdb(path, download_url, &http_client).await?;
-        Ok(Self { reader })
+        Ok(Self {
+            reader: MmdbReader::Mmap(reader),
+        })
     }
 
     async fn load_mmdb<P: AsRef<Path>>(
         path: P,
         download_url: String,
         http_client: &HttpClient,
-    ) -> Result<maxminddb::Reader<Vec<u8>>, Error> {
+    ) -> Result<maxminddb::Reader<maxminddb::Mmap>, Error> {
         let mmdb_file = path.as_ref().to_path_buf();
 
         if !mmdb_file.exists() || forces_download(&download_url) {
@@ -131,13 +170,13 @@ impl Mmdb {
                 })?;
         }
 
-        match maxminddb::Reader::open_readfile(&path) {
+        match open_mmap_reader(&mmdb_file) {
             Ok(r) => Ok(r),
             Err(e) => {
                 warn!(
                     "invalid mmdb `{}`: {}, trying to download again",
-                    path.as_ref().to_string_lossy(),
-                    e.to_string()
+                    mmdb_file.to_string_lossy(),
+                    e
                 );
 
                 // try to download again; ignore ENOENT — another concurrent
@@ -153,13 +192,13 @@ impl Mmdb {
                     .map_err(|x| {
                         Error::InvalidConfig(format!("mmdb download failed: {x}"))
                     })?;
-                Ok(maxminddb::Reader::open_readfile(&path).map_err(|x| {
+                open_mmap_reader(&mmdb_file).map_err(|x| {
                     Error::InvalidConfig(format!(
                         "cant open mmdb `{}`: {}",
-                        path.as_ref().to_string_lossy(),
+                        mmdb_file.to_string_lossy(),
                         x
                     ))
-                })?)
+                })
             }
         }
     }
@@ -184,7 +223,9 @@ mod tests {
         bytes.extend_from_slice(data_record);
         bytes.extend_from_slice(&template[meta_pos..]);
         let reader = maxminddb::Reader::from_source(bytes).expect("valid mmdb");
-        Mmdb { reader }
+        Mmdb {
+            reader: MmdbReader::Bytes(reader),
+        }
     }
 
     fn mmdb_str(s: &str) -> Vec<u8> {
@@ -238,5 +279,17 @@ mod tests {
         ));
         assert!(db.lookup_country(ip).is_err());
         assert_eq!(db.lookup_asn(ip).unwrap().asn_name, "CLOUDFLARENET");
+    }
+
+    #[test]
+    fn open_verified_uses_mmap_and_reads_country() {
+        let template = include_bytes!("../../tests/data/geo-update.mmdb");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Country.mmdb");
+        fs::write(&path, template).unwrap();
+        let db = Mmdb::open_verified(&path).unwrap();
+        assert!(matches!(db.reader, MmdbReader::Mmap(_)));
+        let ip: IpAddr = "1.1.1.1".parse().unwrap();
+        let _ = db.lookup_country(ip);
     }
 }

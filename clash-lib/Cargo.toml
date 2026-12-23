@@ -165,7 +165,7 @@ tracing = "0.1"
 # macOS-only SCDynamicStoreCopyProxies. clash dials and resolves for
 # shadowsocks itself, so shadowsocks' own resolver is never used.
 shadowsocks = { version = "1.25", optional = true, default-features = false, features = ["aead-cipher", "aead-cipher-2022", "stream-cipher", "aead-cipher-extra"] }
-maxminddb = "0.33"
+maxminddb = { version = "0.33", features = ["mmap"] }
 public-suffix = "0.1"
 murmur3 = "0.5"
 
