@@ -68,7 +68,7 @@ pub struct Sender<M> {
     deferral: Arc<Deferral>,
 }
 
-impl<M: Send + 'static> Sender<M> {
+impl<M: Send + Sync + 'static> Sender<M> {
     /// Spawn the sender worker. `send` performs one transmit on the real
     /// socket, waiting for writability itself; it runs inside the caller's
     /// Tokio runtime (the inner socket may need it, e.g. to bind sockets).
