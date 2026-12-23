@@ -24,7 +24,16 @@ use tokio::sync::mpsc;
 use super::deferral::{Deferral, Job};
 
 /// Queued transmits; each carries up to `max_transmit_segments` datagrams.
-const QUEUE_DEPTH: usize = 64;
+/// Mobile targets keep a smaller queue to bound memory across many sockets.
+const QUEUE_DEPTH: usize = if cfg!(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "tvos",
+)) {
+    16
+} else {
+    64
+};
 
 /// A transmit owned by the queue. `M` is the quinn version's addressing
 /// (destination, ECN, source IP).
@@ -60,9 +69,13 @@ pub struct Sender<M> {
 }
 
 impl<M: Send + 'static> Sender<M> {
-    /// Spawn the sender thread. `send` performs one transmit on the real
+    /// Spawn the sender worker. `send` performs one transmit on the real
     /// socket, waiting for writability itself; it runs inside the caller's
     /// Tokio runtime (the inner socket may need it, e.g. to bind sockets).
+    ///
+    /// On mobile targets (Android/iOS/tvOS), spawning one OS thread per QUIC
+    /// socket causes severe thread and memory overhead (e.g. 20–30+ Hysteria2
+    /// sockets). Run `send_loop` as a lightweight Tokio task instead.
     pub fn spawn<S>(deferral: Arc<Deferral>, send: S) -> io::Result<Self>
     where
         S: FnMut(&Queued<M>, &mut Context) -> Poll<io::Result<()>> + Send + 'static,
@@ -72,14 +85,25 @@ impl<M: Send + 'static> Sender<M> {
             waiting: Mutex::new(Vec::new()),
             pool: Mutex::new(Vec::with_capacity(QUEUE_DEPTH)),
         });
-        let runtime = tokio::runtime::Handle::current();
         let sender_shared = shared.clone();
-        std::thread::Builder::new()
-            .name("quic-send".into())
-            .spawn(move || {
-                let _runtime = runtime.enter();
-                futures::executor::block_on(send_loop(rx, sender_shared, send))
-            })?;
+        #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
+        {
+            tokio::spawn(send_loop(rx, sender_shared, send));
+        }
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "tvos",
+        )))]
+        {
+            let runtime = tokio::runtime::Handle::current();
+            std::thread::Builder::new()
+                .name("quic-send".into())
+                .spawn(move || {
+                    let _runtime = runtime.enter();
+                    futures::executor::block_on(send_loop(rx, sender_shared, send))
+                })?;
+        }
         Ok(Self {
             tx,
             shared,
