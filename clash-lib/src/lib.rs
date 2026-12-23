@@ -30,8 +30,12 @@ pub use app::logging::{EventCollector, LogEvent, setup_logging};
 pub use components::RuntimeComponents;
 use components::create_components;
 pub use config::{
-    DNSListen as ClashDNSListen, RuntimeConfig as ClashRuntimeConfig,
-    def::{Config as ClashConfigDef, DNS as ClashDNSConfigDef, LogLevel},
+    DNSListen as ClashDNSListen, OneOrMany, RuntimeConfig as ClashRuntimeConfig,
+    def::{
+        Config as ClashConfigDef, DNS as ClashDNSConfigDef, DNSMode, DnsHijack,
+        LogLevel, Port, TunConfig,
+    },
+    internal::rule::RuleKind,
     listener::InboundOpts,
     safe_paths::SafePaths,
 };
