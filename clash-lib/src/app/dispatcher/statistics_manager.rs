@@ -301,10 +301,6 @@ pub struct Manager {
     ticker: OnceLock<Mutex<TickerState>>,
 }
 
-/// Default capacity of the `closed_flows` ring buffer.
-/// Can be overridden via `experimental.closed-flows-cap` in config.
-pub const DEFAULT_CLOSED_FLOWS_CAP: usize = 50;
-
 static GLOBAL_UPLOAD_BLIP: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_DOWNLOAD_BLIP: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_UPLOAD_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -361,16 +357,6 @@ fn should_block_connection_for_fd_limit() -> bool {
 #[cfg(not(unix))]
 fn should_block_connection_for_fd_limit() -> bool {
     false
-}
-
-/// Global closed_flows capacity. Uses AtomicUsize so it can be
-/// updated on config reload (unlike OnceLock which is set-once).
-static CLOSED_FLOWS_CAP_CONFIG: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(DEFAULT_CLOSED_FLOWS_CAP);
-
-/// Set the global closed_flows capacity. Called during config loading.
-pub fn set_closed_flows_cap(cap: usize) {
-    CLOSED_FLOWS_CAP_CONFIG.store(cap, std::sync::atomic::Ordering::Release);
 }
 
 struct ClosedFlows {

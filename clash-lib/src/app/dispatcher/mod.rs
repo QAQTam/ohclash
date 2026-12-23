@@ -9,8 +9,9 @@ mod tracker;
 #[cfg(feature = "mcp")]
 pub use dial_failures::DialFailure;
 pub use dispatcher_impl::Dispatcher;
+#[cfg(feature = "mcp")]
+pub use statistics_manager::ClosedFlowInfo;
 pub use statistics_manager::{
-    ClosedFlowInfo, DEFAULT_CLOSED_FLOWS_CAP, Manager as StatisticsManager,
-    MemLimitMode, global_traffic_stats, set_closed_flows_cap,
+    Manager as StatisticsManager, global_traffic_stats,
 };
 pub use tracker::Tracker;
