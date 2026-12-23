@@ -85,6 +85,9 @@ pub enum TokioRuntime {
 static POWER_SAVE_MODE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+static NETWORK_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Toggle low-power / screen-off behavior (relaxed TCP keepalive intervals, etc.).
 pub fn set_power_save_mode(enabled: bool) {
     POWER_SAVE_MODE.store(enabled, std::sync::atomic::Ordering::Relaxed);
@@ -95,6 +98,18 @@ pub fn set_power_save_mode(enabled: bool) {
 
 pub fn is_power_save_mode() -> bool {
     POWER_SAVE_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Mark the underlying physical network as changed (e.g. Wi-Fi <-> 5G/4G
+/// handoff on mobile), invalidating cached outbound connections (Hysteria2 QUIC
+/// and AnyTLS pooled sessions) so new streams bind to the new network
+/// immediately.
+pub fn notify_network_change() -> u64 {
+    NETWORK_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release) + 1
+}
+
+pub fn network_generation() -> u64 {
+    NETWORK_GENERATION.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Zero-allocation atomic snapshot of `(upload_bps, download_bps, upload_total, download_total)`.

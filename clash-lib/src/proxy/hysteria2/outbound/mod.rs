@@ -390,20 +390,32 @@ impl Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<Arc<HysteriaConnection>> {
         let iface = sess.iface.as_ref();
+        let current_gen = crate::network_generation();
         self.conn
             .get_or_dial(
                 iface,
-                |c| match c.conn.close_reason() {
-                    Some(reason) => {
-                        tracing::debug!("old connection closed: {:?}", reason);
-                        false
+                |c| {
+                    if c.network_gen != current_gen {
+                        tracing::debug!(
+                            "stale hysteria2 connection from network gen {} (current {})",
+                            c.network_gen,
+                            current_gen
+                        );
+                        return false;
                     }
-                    None => true,
+                    match c.conn.close_reason() {
+                        Some(reason) => {
+                            tracing::debug!("old connection closed: {:?}", reason);
+                            false
+                        }
+                        None => true,
+                    }
                 },
                 |retired| {
-                    retired.conn.close(0u32.into(), b"outbound interface gone")
+                    retired.conn.close(0u32.into(), b"network changed")
                 },
                 || async {
+                    let dial_gen = crate::network_generation();
                     let (session, (driver, guard)) = self
                         .new_authed_connection_inner(sess, resolver)
                         .await
@@ -416,6 +428,7 @@ impl Handler {
                         self.opts.udp_mtu,
                         Some(driver),
                         Some(guard),
+                        dial_gen,
                     ))
                 },
             )
@@ -515,6 +528,7 @@ impl PlainProxyAPIResponse for Handler {
 pub struct HysteriaConnection {
     pub conn: Arc<quinn::Connection>,
     pub udp_sessions: Arc<tokio::sync::Mutex<HashMap<u32, UdpSession>>>,
+    pub network_gen: u64,
 
     // config
     pub udp_mtu: Option<usize>,
@@ -533,10 +547,12 @@ impl HysteriaConnection {
         udp_mtu: Option<u32>,
         h3_conn: Option<H3ClientConnection>,
         h3_guard: Option<SendRequest<OpenStreams, Bytes>>,
+        network_gen: u64,
     ) -> Arc<Self> {
         let s = Arc::new(Self {
             conn,
             udp_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            network_gen,
             udp_mtu: udp_mtu.map(|x| x as usize),
             _h3_conn: h3_conn,
             _h3_guard: h3_guard,

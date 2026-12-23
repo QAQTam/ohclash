@@ -41,5 +41,10 @@ async fn flush_fakeip(State(state): State<CacheState>) -> impl IntoResponse {
 async fn flush_dns(State(state): State<CacheState>) -> impl IntoResponse {
     let resolver = state.components.read().unwrap().dns_resolver.clone();
     resolver.clear_cache().await;
+    // Reset stale DoH/DoT/DoQ sockets off the IPC response path (a client
+    // mid-reconnect can hold its lock for seconds).
+    tokio::spawn(async move {
+        resolver.reset_connections().await;
+    });
     StatusCode::NO_CONTENT.into_response()
 }

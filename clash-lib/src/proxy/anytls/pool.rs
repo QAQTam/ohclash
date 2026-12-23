@@ -28,6 +28,7 @@ pub struct PoolOptions {
 pub(super) struct Route {
     iface: Option<(String, u32)>,
     so_mark: Option<SocketMark>,
+    network_gen: u64,
 }
 
 impl From<&ProxySession> for Route {
@@ -35,6 +36,7 @@ impl From<&ProxySession> for Route {
         Self {
             iface: sess.iface.as_ref().map(|i| (i.name.clone(), i.index)),
             so_mark: sess.so_mark,
+            network_gen: crate::network_generation(),
         }
     }
 }
@@ -80,8 +82,11 @@ impl SessionPool {
 
     /// Takes the newest session for `route`.
     pub(super) fn take(&self, route: &Route) -> Option<Arc<Session>> {
+        let current_gen = crate::network_generation();
         let mut idle = self.idle();
-        idle.retain(|i| !i.session.is_closed());
+        idle.retain(|i| {
+            !i.session.is_closed() && i.route.network_gen == current_gen
+        });
         let (newest, _) = idle
             .iter()
             .enumerate()
@@ -91,7 +96,9 @@ impl SessionPool {
     }
 
     pub(super) fn put(self: &Arc<Self>, session: Arc<Session>, route: Route) {
-        if !session.is_reusable() {
+        if !session.is_reusable()
+            || route.network_gen != crate::network_generation()
+        {
             return;
         }
         self.idle().push(IdleSession {
@@ -117,8 +124,11 @@ impl SessionPool {
 
     /// Closes the sessions idle for too long, the oldest first.
     fn clean(&self) {
+        let current_gen = crate::network_generation();
         let mut idle = self.idle();
-        idle.retain(|i| !i.session.is_closed());
+        idle.retain(|i| {
+            !i.session.is_closed() && i.route.network_gen == current_gen
+        });
         idle.sort_by_key(|i| std::cmp::Reverse(i.session.seq));
         let mut kept = 0;
         idle.retain(|i| {
@@ -137,7 +147,32 @@ mod tests {
         Route {
             iface: None,
             so_mark: Some(so_mark.into()),
+            network_gen: crate::network_generation(),
         }
+    }
+
+    #[tokio::test]
+    async fn network_change_discards_stale_sessions() -> anyhow::Result<()> {
+        let pool = Arc::new(SessionPool::new(PoolOptions::default()));
+        let (stale, _stale_server) = connected().await?;
+        let mut old_route = route(7);
+        old_route.network_gen = crate::network_generation().wrapping_sub(1);
+        // Bypass put's live-gen guard to simulate a session pooled before handoff.
+        pool.idle().push(IdleSession {
+            session: stale,
+            route: old_route.clone(),
+            since: Instant::now(),
+        });
+        assert_eq!(pool.len(), 1);
+
+        let new_route = route(7);
+        assert!(pool.take(&new_route).is_none());
+        assert_eq!(pool.len(), 0);
+        // Late return of a session dialed on the previous generation is dropped.
+        let (late, _late_server) = connected().await?;
+        pool.put(late, old_route);
+        assert_eq!(pool.len(), 0);
+        Ok(())
     }
 
     #[tokio::test]
