@@ -1202,7 +1202,7 @@ impl Manager {
 }
 
 /// Prompts the system allocator to return idle freed pages to the OS.
-fn release_allocator_memory() {
+pub(crate) fn release_allocator_memory() {
     #[cfg(target_vendor = "apple")]
     {
         unsafe extern "C" {
@@ -1215,6 +1215,17 @@ fn release_allocator_memory() {
         // malloc zones; goal = 0 releases as much free memory as possible.
         unsafe {
             let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        // Android bionic scudo: M_PURGE = -101 (from NDK <malloc.h>).
+        const M_PURGE: libc::c_int = -101;
+        unsafe extern "C" {
+            fn mallopt(param: libc::c_int, value: libc::c_int) -> libc::c_int;
+        }
+        unsafe {
+            let _ = mallopt(M_PURGE, 0);
         }
     }
 }

@@ -18,8 +18,8 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 
 // Each local TCP flow has two smoltcp buffers and two application rings.
-// Keep the extension's budget bounded without shrinking the desktop window.
-const TCP_BUFFER_SIZE: usize = if cfg!(target_os = "ios") {
+// Keep mobile extensions' budget bounded without shrinking the desktop window.
+const TCP_BUFFER_SIZE: usize = if cfg!(any(target_os = "ios", target_os = "android")) {
     64 * 1024
 } else {
     256 * 1024

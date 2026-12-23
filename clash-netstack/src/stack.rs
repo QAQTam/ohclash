@@ -89,7 +89,12 @@ impl NetStack {
         crate::tcp_listener::TcpListener,
         crate::udp_socket::UdpSocket,
     ) {
-        Self::with_tcp_tx_capacity_and_mtu(4096, mtu)
+        let cap = if cfg!(any(target_os = "ios", target_os = "android")) {
+            1024
+        } else {
+            4096
+        };
+        Self::with_tcp_tx_capacity_and_mtu(cap, mtu)
     }
 
     /// Like [`NetStack::new`] with a custom bound on queued outbound TCP

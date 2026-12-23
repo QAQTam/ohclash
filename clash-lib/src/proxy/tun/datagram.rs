@@ -23,8 +23,13 @@ pub(crate) async fn handle_inbound_datagram(
 ) {
     let (mut reader, mut writer) = socket.split();
     let dns_writer = writer.clone();
-    // Larger channel absorbs Android QUIC/HTTP3 bursts without dropping packets.
-    let (udp_stream, requests, mut replies) = ChannelDatagram::channel(512);
+    // Bounded channel absorbs mobile QUIC/HTTP3 bursts without inflating memory.
+    let cap = if cfg!(any(target_os = "android", target_os = "ios")) {
+        128
+    } else {
+        512
+    };
+    let (udp_stream, requests, mut replies) = ChannelDatagram::channel(cap);
 
     let sess = Session {
         network: Network::Udp,

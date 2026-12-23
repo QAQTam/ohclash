@@ -88,6 +88,9 @@ static POWER_SAVE_MODE: std::sync::atomic::AtomicBool =
 /// Toggle low-power / screen-off behavior (relaxed TCP keepalive intervals, etc.).
 pub fn set_power_save_mode(enabled: bool) {
     POWER_SAVE_MODE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    if enabled {
+        app::dispatcher::release_allocator_memory();
+    }
 }
 
 pub fn is_power_save_mode() -> bool {

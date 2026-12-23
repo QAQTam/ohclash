@@ -14,4 +14,5 @@ pub use statistics_manager::ClosedFlowInfo;
 pub use statistics_manager::{
     Manager as StatisticsManager, global_traffic_stats,
 };
+pub(crate) use statistics_manager::release_allocator_memory;
 pub use tracker::Tracker;
