@@ -52,6 +52,7 @@ pub enum DNSNetMode {
     Tcp,
     DoT,
     DoH,
+    DoQ,
     Dhcp,
 }
 
@@ -62,6 +63,7 @@ impl Display for DNSNetMode {
             Self::Tcp => write!(f, "TCP"),
             Self::DoT => write!(f, "DoT"),
             Self::DoH => write!(f, "DoH"),
+            Self::DoQ => write!(f, "DoQ"),
             Self::Dhcp => write!(f, "DHCP"),
         }
     }
@@ -605,6 +607,7 @@ impl FromStr for DNSNetMode {
             "TCP" => Ok(Self::Tcp),
             "DoH" => Ok(Self::DoH),
             "DoT" => Ok(Self::DoT),
+            "DoQ" => Ok(Self::DoQ),
             "DHCP" => Ok(Self::Dhcp),
             _ => Err(Error::DNSError("unsupported protocol".into())),
         }
@@ -773,6 +776,9 @@ impl DnsClient {
                 DhcpClient::new(&host, opts.iface, opts.default_iface, opts.fw_mark)
                     .await,
             ));
+        }
+        if matches!(opts.net, DNSNetMode::DoQ) {
+            return Ok(Arc::new(super::doq::DoqClient::new(opts)?));
         }
         if let url::Host::Domain(domain) = &opts.host
             && opts.father.is_none()
@@ -1071,6 +1077,9 @@ async fn dns_stream_builder(
         }
         DNSNetMode::DoH => {
             build_doh_client(opts, addr, runtime, GLOBAL_ROOT_STORE.clone()).await
+        }
+        DNSNetMode::DoQ => {
+            Err(Error::DNSError("DoQ has its own client".to_owned()))
         }
         DNSNetMode::Dhcp => {
             Err(Error::DNSError("DHCP has its own client".to_owned()))

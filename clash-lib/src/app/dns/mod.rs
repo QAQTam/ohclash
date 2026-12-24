@@ -11,6 +11,7 @@ use mockall::automock;
 pub mod config;
 mod dhcp;
 mod dns_client;
+mod doq;
 mod fakeip;
 mod filters;
 mod helper;

@@ -320,6 +320,10 @@ impl Config {
                     port = url.port().unwrap_or(0);
                     net = "DHCP";
                 }
+                "quic" => {
+                    port = url.port().unwrap_or(853);
+                    net = "DoQ";
+                }
 
                 _ => {
                     return Err(Error::InvalidConfig(format!(
@@ -983,6 +987,22 @@ mod tests {
                 assert_eq!(Config::try_from(raw).is_ok(), global && dns);
             }
         }
+    }
+
+    #[test]
+    fn parse_nameserver_quic_scheme() {
+        let servers = vec![
+            "quic://doq.example.com".to_string(),
+            "quic://51.38.181.2:8445/dns-query/test".to_string(),
+        ];
+        let ns = Config::parse_nameserver(&servers).expect("parse quic failed");
+        assert_eq!(ns.len(), 2);
+        assert_eq!(ns[0].net, DNSNetMode::DoQ);
+        assert_eq!(ns[0].port, 853);
+        assert_eq!(ns[0].host.to_string(), "doq.example.com");
+        assert_eq!(ns[1].net, DNSNetMode::DoQ);
+        assert_eq!(ns[1].port, 8445);
+        assert_eq!(ns[1].host.to_string(), "51.38.181.2");
     }
 
     #[test]
